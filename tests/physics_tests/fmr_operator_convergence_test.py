@@ -143,11 +143,10 @@ def _transfer_norms(actual, exact, transfer_maps):
         transfer_maps,
     ):
         target = transfer_map.target_indices
-        difference = actual_component[
-            0, 0, 0, target[:, 0], target[:, 1], target[:, 2]
-        ] - exact_component[
-            0, 0, 0, target[:, 0], target[:, 1], target[:, 2]
-        ]
+        difference = (
+            actual_component.reshape(-1)[target]
+            - exact_component.reshape(-1)[target]
+        )
         squared_error += float(jnp.sum(difference**2))
         count += difference.size
         maximum_error = max(maximum_error, float(jnp.max(jnp.abs(difference))))
@@ -156,8 +155,8 @@ def _transfer_norms(actual, exact, transfer_maps):
 
 def _run_transfers(resolution):
     static, dynamic, _, _ = _build_fmr_case("periodic", resolution)
-    parent_data, fine_data = dynamic.fmr.levels
-    interface = dynamic.fmr.interface
+    parent_data, fine_data = dynamic.fmr.patches
+    interface = dynamic.fmr.interfaces[0]
 
     parent_E = _manufactured_e(parent_data.grids)
     exact_fine_E = _manufactured_e(fine_data.grids)
@@ -220,10 +219,10 @@ def _run_transfers(resolution):
 
 def _run_curls(resolution):
     static, dynamic, _, _ = _build_fmr_case("periodic", resolution)
-    E = tuple(_manufactured_e(data.grids) for data in dynamic.fmr.levels)
-    B = tuple(_manufactured_b(data.grids) for data in dynamic.fmr.levels)
-    exact_curl_E = tuple(_exact_curl_e(data.grids) for data in dynamic.fmr.levels)
-    exact_curl_B = tuple(_exact_curl_b(data.grids) for data in dynamic.fmr.levels)
+    E = tuple(_manufactured_e(data.grids) for data in dynamic.fmr.patches)
+    B = tuple(_manufactured_b(data.grids) for data in dynamic.fmr.patches)
+    exact_curl_E = tuple(_exact_curl_e(data.grids) for data in dynamic.fmr.patches)
+    exact_curl_B = tuple(_exact_curl_b(data.grids) for data in dynamic.fmr.patches)
     E_weights, B_weights = _composite_quadrature_weights(static, dynamic)
     E_masks = _build_vector_region_masks(E_FIELD_LOCATIONS, static, dynamic, True, E_weights)
     B_masks = _build_vector_region_masks(B_FIELD_LOCATIONS, static, dynamic, True, B_weights)
@@ -254,7 +253,7 @@ def _run_stages(resolution):
     dynamic = dynamic._replace(dt=jnp.asarray(dt))
     initial = tuple(
         _periodic_fields(data.grids, 0.0, dynamic.C)
-        for data in dynamic.fmr.levels
+        for data in dynamic.fmr.patches
     )
     E0 = tuple(fields[0] for fields in initial)
     B0 = tuple(fields[1] for fields in initial)
@@ -266,17 +265,17 @@ def _run_stages(resolution):
     B_half = update_B_fmr(E0, B0, static, dynamic)
     exact_B_half = tuple(
         _periodic_fields(data.grids, dt/2.0, dynamic.C)[1]
-        for data in dynamic.fmr.levels
+        for data in dynamic.fmr.patches
     )
     E_full = update_E_fmr(E0, B_half, J, static, dynamic)
     exact_E_full = tuple(
         _periodic_fields(data.grids, dt, dynamic.C)[0]
-        for data in dynamic.fmr.levels
+        for data in dynamic.fmr.patches
     )
     B_full = update_B_fmr(E_full, B_half, static, dynamic)
     exact_B_full = tuple(
         _periodic_fields(data.grids, dt, dynamic.C)[1]
-        for data in dynamic.fmr.levels
+        for data in dynamic.fmr.patches
     )
 
     return {

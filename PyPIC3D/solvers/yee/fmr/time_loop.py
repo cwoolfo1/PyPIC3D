@@ -4,25 +4,25 @@ from PyPIC3D.boundary_conditions import ghost_cells
 from PyPIC3D.boundary_conditions.grid_and_stencil import BC_CONDUCTING
 
 from .curls import fmr_curl_b_to_e, fmr_curl_e_to_b
-from .hierarchy import synchronize_b_levels, synchronize_e_levels
+from .hierarchy import synchronize_b_patches, synchronize_e_patches
 
 
-def update_B_fmr(E_levels, B_levels, static_parameters, dynamic_parameters):
-    """Advance every active FMR B level by the leapfrog half step."""
+def update_B_fmr(E_patches, B_patches, static_parameters, dynamic_parameters):
+    """Advance every active FMR B patch by the leapfrog half step."""
 
     g = int(static_parameters.guard_cells)
     active = slice(g, -g)
-    curl_E_levels = fmr_curl_e_to_b(E_levels, static_parameters, dynamic_parameters)
+    curl_E_patches = fmr_curl_e_to_b(E_patches, static_parameters, dynamic_parameters)
     dt = dynamic_parameters.dt / 2
 
-    updated_levels = []
-    for B_level, curl_level in zip(B_levels, curl_E_levels):
+    updated_patches = []
+    for B_patch, curl_patch in zip(B_patches, curl_E_patches):
         updated_components = []
-        for component, curl_component in zip(B_level, curl_level):
+        for component, curl_component in zip(B_patch, curl_patch):
             component = component.at[:, :, :, active, active, active].add(-dt * curl_component)
             updated_components.append(component)
-        updated_levels.append(tuple(updated_components))
-    return synchronize_b_levels(tuple(updated_levels), dynamic_parameters)
+        updated_patches.append(tuple(updated_components))
+    return synchronize_b_patches(tuple(updated_patches), static_parameters, dynamic_parameters)
 
 
 def _apply_root_conducting_boundaries(E0, static_parameters):
@@ -42,13 +42,13 @@ def _apply_root_conducting_boundaries(E0, static_parameters):
     return Ex, Ey, Ez
 
 
-def update_E_fmr(E_levels, B_levels, J_levels, static_parameters, dynamic_parameters):
-    """Advance active FMR E levels with the explicit composite reverse curl."""
+def update_E_fmr(E_patches, B_patches, J_patches, static_parameters, dynamic_parameters):
+    """Advance active FMR E patches with the explicit composite reverse curl."""
 
     g = int(static_parameters.guard_cells)
     active = slice(g, -g)
-    curl_B_levels = fmr_curl_b_to_e(
-        B_levels,
+    curl_B_patches = fmr_curl_b_to_e(
+        B_patches,
         static_parameters,
         dynamic_parameters,
     )
@@ -56,18 +56,22 @@ def update_E_fmr(E_levels, B_levels, J_levels, static_parameters, dynamic_parame
     C = dynamic_parameters.C
     eps = dynamic_parameters.eps
 
-    updated_levels = []
-    for E_level, J_level, curl_level in zip(E_levels, J_levels, curl_B_levels):
+    updated_patches = []
+    for E_patch, J_patch, curl_patch in zip(E_patches, J_patches, curl_B_patches):
         updated_components = []
-        for component, current, curl_component in zip(E_level, J_level, curl_level):
+        for component, current, curl_component in zip(E_patch, J_patch, curl_patch):
             component = component.at[:, :, :, active, active, active].add(
                 dt * (C**2 * curl_component - current[:, :, :, active, active, active] / eps)
             )
             updated_components.append(component)
-        updated_levels.append(tuple(updated_components))
+        updated_patches.append(tuple(updated_components))
 
-    E0 = _apply_root_conducting_boundaries(updated_levels[0], static_parameters)
-    return synchronize_e_levels((E0, updated_levels[1]), dynamic_parameters)
+    E0 = _apply_root_conducting_boundaries(updated_patches[0], static_parameters)
+    return synchronize_e_patches(
+        (E0, *updated_patches[1:]),
+        static_parameters,
+        dynamic_parameters,
+    )
 
 
 def time_loop_electrodynamic_fmr_fields(

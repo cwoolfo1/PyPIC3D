@@ -224,14 +224,15 @@ def dump_parameters_to_toml(simulation_stats, static_parameters, dynamic_paramet
     if static_parameters.fmr_enabled:
         config["fmr"] = {
             "enabled": True,
-            "levels": [
+            "patches": [
                 {
-                    "parent": int(level.parent),
-                    "refinement_ratio": int(level.refinement_ratio),
-                    "coarse_start": [int(index) for index in level.parent_start],
-                    "coarse_stop": [int(index) for index in level.parent_stop],
+                    "parent": int(patch.parent),
+                    "refinement_ratio": int(patch.refinement_ratio),
+                    "coarse_start": [int(index) for index in patch.parent_start],
+                    "coarse_stop": [int(index) for index in patch.parent_stop],
+                    "tile_shape": [int(width) for width in patch.tile_shape],
                 }
-                for level in static_parameters.fmr_levels[1:]
+                for patch in static_parameters.fmr_patches[1:]
             ],
         }
 

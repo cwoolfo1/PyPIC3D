@@ -38,7 +38,7 @@ class StaticParameters(NamedTuple):
     particle_boundary_conditions: tuple
     field_mesh: object
     fmr_enabled: bool = False
-    fmr_levels: tuple = ()
+    fmr_patches: tuple = ()
 
 
 class DynamicParameters(NamedTuple):
@@ -134,7 +134,7 @@ def build_static_parameters(static_config):
         ),
         field_mesh=_field_mesh(static_config, tile_shape),
         fmr_enabled=bool(static_config.get("fmr_enabled", False)),
-        fmr_levels=tuple(static_config.get("fmr_levels", ())),
+        fmr_patches=tuple(static_config.get("fmr_patches", ())),
     )
 
 
@@ -190,7 +190,7 @@ def _output_value(value):
 
 
 def static_parameters_for_output(static_parameters):
-    skip = {"field_mesh", "fmr_levels"}
+    skip = {"field_mesh", "fmr_patches"}
     static_items = static_parameters._asdict()
     return {
         key: _output_value(value)

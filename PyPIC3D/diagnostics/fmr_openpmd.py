@@ -19,45 +19,46 @@ from PyPIC3D.solvers.yee.fmr.types import B_FIELD_LOCATIONS, E_FIELD_LOCATIONS
 class FMRPatchDescriptor:
     """Geometry and tiled output layout for one FMR patch series."""
 
-    level: object
+    patch: object
     patch_index: int
     layout: TiledMeshLayout
 
 
-def build_fmr_patch_descriptors(levels, guard_cells, dtype=np.float64):
-    """Build the ordered output topology for the current one-patch levels."""
+def build_fmr_patch_descriptors(patches, guard_cells, dtype=np.float64):
+    """Build the ordered output topology for the FMR patch tree."""
 
-    root_level, fine_level = levels
-    expected_fine_origin = tuple(
-        root_origin + coarse_start * coarse_spacing
-        for root_origin, coarse_start, coarse_spacing in zip(
-            root_level.lower,
-            fine_level.parent_start,
-            root_level.spacing,
+    for patch in patches[1:]:
+        parent = patches[patch.parent]
+        expected_origin = tuple(
+            parent_origin + coarse_start * parent_spacing
+            for parent_origin, coarse_start, parent_spacing in zip(
+                parent.lower,
+                patch.parent_start,
+                parent.spacing,
+            )
         )
-    )
-    if fine_level.lower != expected_fine_origin:
-        raise ValueError("FMR fine-patch origin is inconsistent with its coarse bounds.")
+        if patch.lower != expected_origin:
+            raise ValueError("FMR patch origin is inconsistent with its parent bounds.")
 
     return tuple(
         FMRPatchDescriptor(
-            level=level,
-            patch_index=0,
+            patch=patch,
+            patch_index=int(patch.index),
             layout=TiledMeshLayout(
-                global_shape=tuple(int(width) for width in level.shape),
-                tile_shape=tuple(int(width) for width in level.tile_shape),
+                global_shape=tuple(int(width) for width in patch.shape),
+                tile_shape=tuple(int(width) for width in patch.tile_shape),
                 guard_cells=int(guard_cells),
                 active_dims=(1, 1, 1),
                 dtype=dtype,
             ),
         )
-        for level in levels
+        for patch in patches
     )
 
 
 def fmr_series_name(patch):
     return (
-        f"fields_level_{int(patch.level.index):02d}_"
+        f"fields_level_{int(patch.patch.depth):02d}_"
         f"patch_{int(patch.patch_index):03d}"
     )
 
@@ -70,12 +71,12 @@ def fmr_iteration_filename(patch, step, extension=".h5"):
     return f"{fmr_series_name(patch)}_{int(step):08d}{extension}"
 
 
-def _configure_fmr_mesh(mesh, level):
+def _configure_fmr_mesh(mesh, patch):
     mesh.geometry = io.Geometry.cartesian
     mesh.data_order = io.Data_Order.C if hasattr(io, "Data_Order") else "C"
     mesh.axis_labels = ["x", "y", "z"]
-    mesh.grid_spacing = [float(spacing) for spacing in level.spacing]
-    mesh.grid_global_offset = [float(origin) for origin in level.lower]
+    mesh.grid_spacing = [float(spacing) for spacing in patch.spacing]
+    mesh.grid_global_offset = [float(origin) for origin in patch.lower]
     mesh.grid_unit_SI = 1.0
 
 
@@ -86,18 +87,18 @@ def fmr_component_position(location):
 
 
 def _set_fmr_iteration_attributes(iteration, patch):
-    level = patch.level
-    iteration.set_attribute("fmrLevel", np.int64(level.index))
+    patch_geometry = patch.patch
+    iteration.set_attribute("fmrLevel", np.int64(patch_geometry.depth))
     iteration.set_attribute("fmrPatch", np.int64(patch.patch_index))
-    iteration.set_attribute("fmrParent", np.int64(level.parent))
-    iteration.set_attribute("refinementRatio", np.int64(level.refinement_ratio))
-    iteration.set_attribute("coarseStart", np.asarray(level.parent_start, dtype=np.int64))
-    iteration.set_attribute("coarseStop", np.asarray(level.parent_stop, dtype=np.int64))
+    iteration.set_attribute("fmrParent", np.int64(patch_geometry.parent))
+    iteration.set_attribute("refinementRatio", np.int64(patch_geometry.refinement_ratio))
+    iteration.set_attribute("coarseStart", np.asarray(patch_geometry.parent_start, dtype=np.int64))
+    iteration.set_attribute("coarseStop", np.asarray(patch_geometry.parent_stop, dtype=np.int64))
 
 
 def _reset_vector_record(iteration, name, component_name, position, patch):
     mesh = iteration.meshes[name]
-    _configure_fmr_mesh(mesh, patch.level)
+    _configure_fmr_mesh(mesh, patch.patch)
     record = mesh[component_name]
     record.reset_dataset(
         io.Dataset(np.dtype(patch.layout.dtype), list(patch.layout.global_shape))

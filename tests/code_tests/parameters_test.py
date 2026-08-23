@@ -62,7 +62,7 @@ class TestKernelParameters(unittest.TestCase):
         self.assertNotIn("particle_species_names", static_parameters._asdict())
         self.assertNotIn("particle_species_metadata", static_parameters._asdict())
         self.assertFalse(static_parameters.fmr_enabled)
-        self.assertEqual(static_parameters.fmr_levels, ())
+        self.assertEqual(static_parameters.fmr_patches, ())
         self.assertIsInstance(hash(static_parameters), int)
         with self.assertRaises(TypeError):
             static_parameters["current_deposition"]
@@ -88,13 +88,13 @@ class TestKernelParameters(unittest.TestCase):
             Nz=4,
             tile_shape=(4, 4, 4),
         )
-        fmr_levels = ((0, 2, (1, 1, 1), (3, 3, 3)),)
+        fmr_patches = ((0, 2, (1, 1, 1), (3, 3, 3)),)
         fmr_data = {"weights": jax.numpy.ones((4, 8))}
 
         static_config = static_parameters._asdict()
         static_config.update(
             fmr_enabled=True,
-            fmr_levels=fmr_levels,
+            fmr_patches=fmr_patches,
         )
         dynamic_config = dynamic_parameters._asdict()
         dynamic_config["fmr"] = fmr_data
@@ -103,7 +103,7 @@ class TestKernelParameters(unittest.TestCase):
         dynamic_parameters = build_dynamic_parameters(dynamic_config)
 
         self.assertTrue(static_parameters.fmr_enabled)
-        self.assertEqual(static_parameters.fmr_levels, fmr_levels)
+        self.assertEqual(static_parameters.fmr_patches, fmr_patches)
         self.assertNotIn("fmr_interpolation_order", static_parameters._fields)
         self.assertIsInstance(hash(static_parameters), int)
         self.assertIs(dynamic_parameters.fmr, fmr_data)
@@ -111,7 +111,7 @@ class TestKernelParameters(unittest.TestCase):
         static_output = static_parameters_for_output(static_parameters)
         dynamic_output = dynamic_parameters_for_output(dynamic_parameters)
         self.assertTrue(static_output["fmr_enabled"])
-        self.assertNotIn("fmr_levels", static_output)
+        self.assertNotIn("fmr_patches", static_output)
         self.assertNotIn("fmr", dynamic_output)
 
     def test_public_deposition_methods_are_jitted_static_parameter_boundaries(self):

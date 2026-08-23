@@ -18,12 +18,15 @@ from PyPIC3D.solvers.yee.fmr import (
     B_FIELD_LOCATIONS,
     E_FIELD_LOCATIONS,
     build_fmr_hierarchy,
-    initialize_fmr_field_levels,
-    load_fmr_levels,
-    synchronize_e_levels,
+    initialize_fmr_patch_fields,
+    load_fmr_patches,
+    synchronize_e_patches,
     time_loop_electrodynamic_fmr_fields,
 )
-from PyPIC3D.solvers.yee.fmr.grids import component_coordinate_axes
+from PyPIC3D.solvers.yee.fmr.grids import (
+    component_coordinate_axes,
+    component_tiled_coordinates,
+)
 from PyPIC3D.solvers.yee.fmr.quadrature import build_fmr_quadrature_weights
 from PyPIC3D.solvers.yee.fmr.transfers import interpolate_coarse_to_fine
 from PyPIC3D.solvers.yee.first_order_yee import (
@@ -48,12 +51,7 @@ CFL = 0.8
 
 
 def _component_coordinates(grids, locations):
-    x_axis, y_axis, z_axis = component_coordinate_axes(grids, locations)
-    return (
-        x_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis, jnp.newaxis],
-        y_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis],
-        z_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :],
-    )
+    return component_tiled_coordinates(grids, locations)
 
 
 def _tm111_fields(grids, time_value, wave_speed):
@@ -165,7 +163,7 @@ def _initialize_analytic_fields(
     for E_level, B_level, level_data in zip(
         E_levels,
         B_levels,
-        dynamic_parameters.fmr.levels,
+        dynamic_parameters.fmr.patches,
     ):
         exact_E, exact_B = analytic_fields(
             level_data.grids,
@@ -190,14 +188,18 @@ def _initialize_analytic_fields(
         ))
 
     return (
-        synchronize_e_levels(tuple(initialized_E), dynamic_parameters),
+        synchronize_e_patches(
+            tuple(initialized_E),
+            static_parameters,
+            dynamic_parameters,
+        ),
         tuple(initialized_B),
     )
 
 
 def _coordinate_mesh(grids, locations, level, guard_cells):
     g = int(guard_cells)
-    axes = component_coordinate_axes(grids, locations)
+    axes = component_coordinate_axes(level, locations, guard_cells)
     axes = tuple(
         axis[g:g + cells]
         for axis, cells in zip(axes, level.shape)
@@ -267,8 +269,8 @@ def _build_vector_region_masks(
     masks = {region: [] for region in REGIONS}
 
     for level_index, (level, level_data, weights) in enumerate(zip(
-        static_parameters.fmr_levels,
-        dynamic_parameters.fmr.levels,
+        static_parameters.fmr_patches,
+        dynamic_parameters.fmr.patches,
         level_weights,
     )):
         for region in REGIONS:
@@ -408,12 +410,13 @@ def _magnetic_divergence(
         derivative = _yee_forward_difference
         derivative_arguments = (g,)
     else:
-        fine_level = static_parameters.fmr_levels[1]
+        fine_level = static_parameters.fmr_patches[1]
         fine_static_parameters = static_parameters._replace(
             tile_shape=fine_level.tile_shape,
+            field_mesh=fine_level.field_mesh,
             boundary_conditions=(BC_CONSTANT, BC_CONSTANT, BC_CONSTANT),
             fmr_enabled=False,
-            fmr_levels=(),
+            fmr_patches=(),
         )
         B_work = ghost_cells.update_tiled_vector_ghost_cells(
             B_level,
@@ -456,8 +459,8 @@ def _build_divergence_region_masks(
     divergence_locations = ("V", "V", "V")
 
     for level_index, (level, level_data) in enumerate(zip(
-        static_parameters.fmr_levels,
-        dynamic_parameters.fmr.levels,
+        static_parameters.fmr_patches,
+        dynamic_parameters.fmr.patches,
     )):
         coordinates = _coordinate_mesh(
             level_data.grids,
@@ -499,10 +502,10 @@ def _magnetic_divergence_norms(
         )
         for level_index, (B_level, level) in enumerate(zip(
             B_levels,
-            static_parameters.fmr_levels,
+            static_parameters.fmr_patches,
         ))
     )
-    volumes = tuple(jnp.prod(jnp.asarray(level.spacing)) for level in static_parameters.fmr_levels)
+    volumes = tuple(jnp.prod(jnp.asarray(level.spacing)) for level in static_parameters.fmr_patches)
     l2_norms = []
     infinity_norms = []
 
@@ -528,30 +531,16 @@ def _interface_constraint_residual(E_levels, dynamic_parameters):
     prolonged = interpolate_coarse_to_fine(
         E_levels[0],
         E_levels[1],
-        dynamic_parameters.fmr.interface.e_coarse_to_fine_maps,
+        dynamic_parameters.fmr.interfaces[0].e_coarse_to_fine_maps,
     )
     residual = 0.0
     for actual, expected, interpolation_map in zip(
         E_levels[1],
         prolonged,
-        dynamic_parameters.fmr.interface.e_coarse_to_fine_maps,
+        dynamic_parameters.fmr.interfaces[0].e_coarse_to_fine_maps,
     ):
         target = interpolation_map.target_indices
-        difference = actual[
-            0,
-            0,
-            0,
-            target[:, 0],
-            target[:, 1],
-            target[:, 2],
-        ] - expected[
-            0,
-            0,
-            0,
-            target[:, 0],
-            target[:, 1],
-            target[:, 2],
-        ]
+        difference = actual.reshape(-1)[target] - expected.reshape(-1)[target]
         residual = jnp.maximum(residual, jnp.max(jnp.abs(difference)))
     return float(residual)
 
@@ -592,7 +581,7 @@ def _build_fmr_case(problem, resolution, dt_value=None, final_time_value=None):
     config = {
         "fmr": {
             "enabled": True,
-            "levels": [
+            "patches": [
                 {
                     "parent": 0,
                     "refinement_ratio": REFINEMENT_RATIO,
@@ -616,14 +605,15 @@ def _build_fmr_case(problem, resolution, dt_value=None, final_time_value=None):
         "z_min": 0.0,
         "z_max": DOMAIN_LENGTHS[2],
     }
-    levels = load_fmr_levels(
+    patches = load_fmr_patches(
         config,
         geometry_values,
         static_parameters.tile_shape,
     )
     static_parameters = static_parameters._replace(
         fmr_enabled=True,
-        fmr_levels=levels,
+        fmr_patches=patches,
+        field_mesh=patches[0].field_mesh,
     )
     dynamic_parameters = dynamic_parameters._replace(
         fmr=build_fmr_hierarchy(static_parameters, dynamic_parameters)
@@ -632,7 +622,7 @@ def _build_fmr_case(problem, resolution, dt_value=None, final_time_value=None):
     wave_number = math.sqrt(3.0) * (2.0 * math.pi if periodic else math.pi)
     period = 2.0 * math.pi / (float(dynamic_parameters.C) * wave_number)
     final_time = period / 3.0 if final_time_value is None else float(final_time_value)
-    fine_spacing = static_parameters.fmr_levels[-1].spacing
+    fine_spacing = static_parameters.fmr_patches[-1].spacing
     dt_max = float(courant_condition(CFL, *fine_spacing, dynamic_parameters))
     requested_dt = dt_max if dt_value is None else float(dt_value)
     number_of_steps = math.ceil(final_time / requested_dt)
@@ -644,20 +634,11 @@ def _build_fmr_case(problem, resolution, dt_value=None, final_time_value=None):
 
 
 def _composite_quadrature_weights(static_parameters, dynamic_parameters):
-    parent_level, fine_level = static_parameters.fmr_levels
-    parent_runtime, fine_runtime = dynamic_parameters.fmr.levels
-    interface = dynamic_parameters.fmr.interface
-    parent_E, parent_B, fine_E, fine_B = build_fmr_quadrature_weights(
-        parent_level,
-        fine_level,
-        parent_runtime.grids,
-        fine_runtime.grids,
-        interface.e_coarse_to_fine_maps,
-        parent_runtime.b_active_masks,
-        fine_runtime.b_active_masks,
+    return build_fmr_quadrature_weights(
+        static_parameters.fmr_patches,
+        dynamic_parameters.fmr.patches,
         static_parameters.guard_cells,
     )
-    return (parent_E, fine_E), (parent_B, fine_B)
 
 
 def _run_problem(
@@ -678,7 +659,7 @@ def _run_problem(
     )
 
     E0, B0, J0, phi, rho = initialize_fields(static_parameters, dynamic_parameters)
-    E_levels, B_levels, J_levels = initialize_fmr_field_levels(
+    E_levels, B_levels, J_levels = initialize_fmr_patch_fields(
         E0,
         B0,
         J0,
@@ -707,9 +688,9 @@ def _run_problem(
         jnp.asarray(False),
     )
 
-    interface_maps = dynamic_parameters.fmr.interface.e_coarse_to_fine_maps
+    interface_maps = dynamic_parameters.fmr.interfaces[0].e_coarse_to_fine_maps
     interface_parent_indices = tuple(
-        jnp.unique(interpolation_map.source_indices.reshape((-1, 3)), axis=0)
+        jnp.unique(interpolation_map.source_indices.reshape(-1))
         for interpolation_map in interface_maps
     )
 
@@ -782,7 +763,7 @@ def _run_problem(
             exact_time = (step_index + 1) * dynamic_parameters.dt
             exact_E = tuple(
                 analytic_fields(level_data.grids, exact_time, dynamic_parameters.C)[0]
-                for level_data in dynamic_parameters.fmr.levels
+                for level_data in dynamic_parameters.fmr.patches
             )
             E0, E1 = field_state[0]
             updated_E0 = []
@@ -792,21 +773,12 @@ def _run_problem(
                 exact_E[0],
                 interface_parent_indices,
             ):
-                component = component.at[
-                    0,
-                    0,
-                    0,
-                    source_indices[:, 0],
-                    source_indices[:, 1],
-                    source_indices[:, 2],
-                ].set(exact_component[
-                    0,
-                    0,
-                    0,
-                    source_indices[:, 0],
-                    source_indices[:, 1],
-                    source_indices[:, 2],
-                ], unique_indices=True)
+                flat_component = component.reshape(-1)
+                flat_exact = exact_component.reshape(-1)
+                component = flat_component.at[source_indices].set(
+                    flat_exact[source_indices],
+                    unique_indices=True,
+                ).reshape(component.shape)
                 updated_E0.append(component)
             for component, exact_component, interpolation_map in zip(
                 E1,
@@ -814,21 +786,12 @@ def _run_problem(
                 interface_maps,
             ):
                 target = interpolation_map.target_indices
-                component = component.at[
-                    0,
-                    0,
-                    0,
-                    target[:, 0],
-                    target[:, 1],
-                    target[:, 2],
-                ].set(exact_component[
-                    0,
-                    0,
-                    0,
-                    target[:, 0],
-                    target[:, 1],
-                    target[:, 2],
-                ], unique_indices=True)
+                flat_component = component.reshape(-1)
+                flat_exact = exact_component.reshape(-1)
+                component = flat_component.at[target].set(
+                    flat_exact[target],
+                    unique_indices=True,
+                ).reshape(component.shape)
                 updated_E1.append(component)
             field_state = ((tuple(updated_E0), tuple(updated_E1)), *field_state[1:])
         return field_state, diagnostics(field_state)
@@ -850,7 +813,7 @@ def _run_problem(
     energy_history, divergence_l2_history, divergence_infinity_history = history
     exact_levels = tuple(
         analytic_fields(level_data.grids, final_time, dynamic_parameters.C)
-        for level_data in dynamic_parameters.fmr.levels
+        for level_data in dynamic_parameters.fmr.patches
     )
     exact_E_levels = tuple(fields_at_time[0] for fields_at_time in exact_levels)
     exact_B_levels = tuple(fields_at_time[1] for fields_at_time in exact_levels)

@@ -49,12 +49,12 @@ class TiledFieldSnapshot:
 
 
 @dataclass(frozen=True)
-class FMRFieldSnapshot:
-    """One output timestep containing a host-owned snapshot for every FMR level."""
+class FMRPatchSnapshot:
+    """One output timestep containing a host-owned snapshot for every FMR patch."""
 
     step: int
     time: float
-    levels: Tuple[TiledFieldSnapshot, ...]
+    patches: Tuple[TiledFieldSnapshot, ...]
 
 
 @dataclass(frozen=True)
@@ -134,25 +134,26 @@ def make_tiled_field_snapshot(field_map, *, step, time):
     )
 
 
-def make_fmr_field_snapshot(field_map, *, step, time, level_count):
-    level_maps = [dict() for _ in range(int(level_count))]
+def make_fmr_patch_snapshot(field_map, *, step, time, patch_count):
+    patch_maps = [dict() for _ in range(int(patch_count))]
 
-    for name, field_levels in field_map.items():
-        if len(field_levels) != int(level_count):
+    for name, field_patches in field_map.items():
+        if len(field_patches) != int(patch_count):
             raise ValueError(
-                f"FMR field {name} has {len(field_levels)} levels, expected {int(level_count)}."
+                f"FMR field {name} has {len(field_patches)} patches, "
+                f"expected {int(patch_count)}."
             )
-        for level_index, level_field in enumerate(field_levels):
-            level_maps[level_index][name] = level_field
+        for patch_index, patch_field in enumerate(field_patches):
+            patch_maps[patch_index][name] = patch_field
 
-    level_snapshots = tuple(
-        make_tiled_field_snapshot(level_map, step=step, time=time)
-        for level_map in level_maps
+    patch_snapshots = tuple(
+        make_tiled_field_snapshot(patch_map, step=step, time=time)
+        for patch_map in patch_maps
     )
-    return FMRFieldSnapshot(
+    return FMRPatchSnapshot(
         step=int(step),
         time=float(time),
-        levels=level_snapshots,
+        patches=patch_snapshots,
     )
 
 
@@ -352,13 +353,13 @@ class AsyncFMROpenPMDFieldWriter(_AsyncSnapshotWriter):
         self.output_dir = output_dir
         self.static_parameters = static_parameters
         self.dynamic_parameters = dynamic_parameters
-        self.levels = tuple(static_parameters.fmr_levels)
+        self.patch_geometry = tuple(static_parameters.fmr_patches)
 
-        if len(self.levels) != 2:
-            raise ValueError("FMR openPMD output requires one root and one fine patch.")
+        if len(self.patch_geometry) < 2:
+            raise ValueError("FMR openPMD output requires a root and at least one refinement patch.")
 
         self.patches = build_fmr_patch_descriptors(
-            self.levels,
+            self.patch_geometry,
             static_parameters.guard_cells,
             dtype,
         )
@@ -367,18 +368,18 @@ class AsyncFMROpenPMDFieldWriter(_AsyncSnapshotWriter):
             setup_fmr_openpmd_viewer_files(self.output_dir, self.patches)
 
     def enqueue_fields(self, field_map, *, step, time, block=True):
-        snapshot = make_fmr_field_snapshot(
+        snapshot = make_fmr_patch_snapshot(
             field_map,
             step=step,
             time=time,
-            level_count=len(self.levels),
+            patch_count=len(self.patch_geometry),
         )
         return self.enqueue(snapshot, block=block)
 
     def _write_snapshot(self, snapshot):
-        for patch, level_snapshot in zip(self.patches, snapshot.levels):
+        for patch, patch_snapshot in zip(self.patches, snapshot.patches):
             write_fmr_patch_snapshot_openpmd(
-                level_snapshot,
+                patch_snapshot,
                 output_dir=self.output_dir,
                 patch=patch,
                 dt=self.dynamic_parameters.dt,

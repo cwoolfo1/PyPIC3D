@@ -1,204 +1,112 @@
-"""Active FMR degrees of freedom and diagnostic composite quadrature."""
+"""Patch ownership masks and composite FMR quadrature."""
 
 import jax.numpy as jnp
 
-from .grids import _coordinate_tolerance, component_coordinate_axes
+from .grids import _coordinate_tolerance
+from .transfers import _canonical_storage_indices, _logical_coordinates
 from .types import B_FIELD_LOCATIONS, E_FIELD_LOCATIONS
 
 
-def _component_inside_mask(grids, locations, level, refined_bounds, guard_cells):
-    g = int(guard_cells)
-    axes = component_coordinate_axes(grids, locations)
-    active_axes = tuple(axis[g:g + cells] for axis, cells in zip(axes, level.shape))
-    x, y, z = jnp.meshgrid(*active_axes, indexing="ij")
+def _component_outer_mask(patch, locations, guard_cells):
+    storage, logical = _canonical_storage_indices(patch, guard_cells)
+    if patch.parent < 0:
+        return jnp.ones(storage.shape[0], dtype=bool)
 
-    tolerance = _coordinate_tolerance(*active_axes)
-    inside = jnp.ones(x.shape, dtype=bool)
-    for coordinate, (lower, upper) in zip((x, y, z), refined_bounds):
+    coordinates = _logical_coordinates(patch, locations, logical)
+    tolerance = _coordinate_tolerance(*coordinates)
+    inside = jnp.ones(storage.shape[0], dtype=bool)
+    for coordinate, lower, upper in zip(coordinates, patch.lower, patch.upper):
         inside &= (coordinate > lower + tolerance) & (coordinate < upper - tolerance)
-
-    return inside[jnp.newaxis, jnp.newaxis, jnp.newaxis, :, :, :]
-
-
-def build_field_active_masks(
-    parent_level,
-    fine_level,
-    parent_grids,
-    fine_grids,
-    field_locations,
-    guard_cells,
-):
-    """Build component-specific ownership masks for either Yee vector."""
-
-    refined_bounds = tuple(zip(fine_level.lower, fine_level.upper))
-    parent_masks = []
-    fine_masks = []
-    for locations in field_locations:
-        parent_inside = _component_inside_mask(
-            parent_grids,
-            locations,
-            parent_level,
-            refined_bounds,
-            guard_cells,
-        )
-        fine_inside = _component_inside_mask(
-            fine_grids,
-            locations,
-            fine_level,
-            refined_bounds,
-            guard_cells,
-        )
-        parent_masks.append(~parent_inside)
-        fine_masks.append(fine_inside)
-    return tuple(parent_masks), tuple(fine_masks)
+    return inside
 
 
-def _fine_e_active_masks(fine_level, e_coarse_to_fine_maps, guard_cells):
-    """Build E ownership without borrowing the component-wise B shapes."""
+def _component_child_mask(patch, child, locations, guard_cells):
+    storage, logical = _canonical_storage_indices(patch, guard_cells)
+    coordinates = _logical_coordinates(patch, locations, logical)
+    tolerance = _coordinate_tolerance(*coordinates)
+    inside = jnp.ones(storage.shape[0], dtype=bool)
+    for coordinate, lower, upper in zip(coordinates, child.lower, child.upper):
+        inside &= (coordinate > lower + tolerance) & (coordinate < upper - tolerance)
+    return inside
 
-    g = int(guard_cells)
-    fine_shape = fine_level.shape
-    weight_shape = (1, 1, 1, *fine_shape)
-    fine_shape_array = jnp.asarray(fine_shape, dtype=jnp.int32)
 
+def build_patch_active_masks(patch, children, field_locations, guard_cells):
+    """Build component ownership over one patch's canonical tile interiors."""
+
+    tile_counts = tuple(cells // width for cells, width in zip(patch.shape, patch.tile_shape))
+    active_shape = (*tile_counts, *patch.tile_shape)
     masks = []
-    for interpolation_map in e_coarse_to_fine_maps:
-        mask = jnp.ones(weight_shape, dtype=bool)
-        target = interpolation_map.target_indices - g
-        physical = jnp.all((target >= 0) & (target < fine_shape_array), axis=1)
-        target = target[physical]
-        mask = mask.at[
-            0,
-            0,
-            0,
-            target[:, 0],
-            target[:, 1],
-            target[:, 2],
-        ].set(False, unique_indices=True)
-        masks.append(mask)
-
+    for locations in field_locations:
+        active = _component_outer_mask(patch, locations, guard_cells)
+        for child in children:
+            active &= ~_component_child_mask(patch, child, locations, guard_cells)
+        masks.append(active.reshape(active_shape))
     return tuple(masks)
 
 
-def _component_parent_composite_weights(
-    parent_grids,
-    fine_grids,
-    locations,
-    parent_level,
-    fine_level,
-    guard_cells,
-):
-    """Return coarse dual volumes not covered by active fine dual volumes."""
+def _child_covered_bounds(child, locations, guard_cells):
+    storage, logical = _canonical_storage_indices(child, guard_cells)
+    coordinates = _logical_coordinates(child, locations, logical)
+    outer = _component_outer_mask(child, locations, guard_cells)
+    bounds = []
+    for coordinate, spacing in zip(coordinates, child.spacing):
+        lower = jnp.min(jnp.where(outer, coordinate - 0.5 * spacing, jnp.inf))
+        upper = jnp.max(jnp.where(outer, coordinate + 0.5 * spacing, -jnp.inf))
+        bounds.append((lower, upper))
+    return tuple(bounds)
 
-    g = int(guard_cells)
-    parent_spacing = tuple(jnp.asarray(value) for value in parent_level.spacing)
-    fine_spacing = tuple(jnp.asarray(value) for value in fine_level.spacing)
-    parent_volume = jnp.prod(jnp.asarray(parent_level.spacing))
-    refined_bounds = tuple(zip(fine_level.lower, fine_level.upper))
 
-    parent_axes = component_coordinate_axes(parent_grids, locations)
-    parent_axes = tuple(
-        axis[g:g + cells]
-        for axis, cells in zip(
-            parent_axes,
-            parent_level.shape,
-        )
-    )
-    fine_axes = component_coordinate_axes(fine_grids, locations)
-    fine_axes = tuple(
-        axis[g:g + cells]
-        for axis, cells in zip(
-            fine_axes,
-            fine_level.shape,
-        )
-    )
+def _component_composite_weights(patch, children, locations, guard_cells):
+    """Return patch dual volumes not replaced by direct children."""
 
-    # Constrained fine interface points own no volume.  Along each axis the
-    # remaining fine dual intervals form one contiguous interval; its Cartesian
-    # product is the region actually replacing coarse control volume.
-    tolerance = _coordinate_tolerance(*parent_axes, *fine_axes)
-    fine_covered_bounds = []
-    for axis, spacing, (lower, upper) in zip(
-        fine_axes,
-        fine_spacing,
-        refined_bounds,
-    ):
-        active = (axis > lower + tolerance) & (axis < upper - tolerance)
-        covered_lower = jnp.min(jnp.where(active, axis - 0.5 * spacing, jnp.inf))
-        covered_upper = jnp.max(jnp.where(active, axis + 0.5 * spacing, -jnp.inf))
-        fine_covered_bounds.append((covered_lower, covered_upper))
+    _, logical = _canonical_storage_indices(patch, guard_cells)
+    coordinates = _logical_coordinates(patch, locations, logical)
+    patch_volume = jnp.prod(jnp.asarray(patch.spacing))
+    overlap_volume = jnp.zeros(logical.shape[0], dtype=patch_volume.dtype)
 
-    coordinates = jnp.meshgrid(*parent_axes, indexing="ij")
-    overlap_volume = jnp.ones(coordinates[0].shape, dtype=parent_volume.dtype)
-    for coordinate, spacing, (covered_lower, covered_upper) in zip(
-        coordinates,
-        parent_spacing,
-        fine_covered_bounds,
-    ):
-        dual_lower = coordinate - 0.5 * spacing
-        dual_upper = coordinate + 0.5 * spacing
-        overlap_width = jnp.maximum(
-            jnp.minimum(dual_upper, covered_upper)
-            - jnp.maximum(dual_lower, covered_lower),
-            0.0,
-        )
-        overlap_volume *= overlap_width
+    for child in children:
+        child_overlap = jnp.ones(logical.shape[0], dtype=patch_volume.dtype)
+        for coordinate, spacing, (covered_lower, covered_upper) in zip(
+            coordinates,
+            patch.spacing,
+            _child_covered_bounds(child, locations, guard_cells),
+        ):
+            dual_lower = coordinate - 0.5 * spacing
+            dual_upper = coordinate + 0.5 * spacing
+            child_overlap *= jnp.maximum(
+                jnp.minimum(dual_upper, covered_upper)
+                - jnp.maximum(dual_lower, covered_lower),
+                0.0,
+            )
+        overlap_volume += child_overlap
 
-    weight = jnp.maximum(parent_volume - overlap_volume, 0.0)
-    zero_tolerance = 32.0 * jnp.finfo(weight.dtype).eps * parent_volume
+    weight = jnp.maximum(patch_volume - overlap_volume, 0.0)
+    zero_tolerance = 32.0 * jnp.finfo(weight.dtype).eps * patch_volume
     weight = jnp.where(weight > zero_tolerance, weight, 0.0)
-    return weight[jnp.newaxis, jnp.newaxis, jnp.newaxis, :, :, :]
+    weight *= _component_outer_mask(patch, locations, guard_cells)
+
+    tile_counts = tuple(cells // width for cells, width in zip(patch.shape, patch.tile_shape))
+    return weight.reshape((*tile_counts, *patch.tile_shape))
 
 
-def build_fmr_quadrature_weights(
-    parent_level,
-    fine_level,
-    parent_grids,
-    fine_grids,
-    e_coarse_to_fine_maps,
-    parent_b_masks,
-    fine_b_masks,
-    guard_cells,
-):
-    """Build level-major geometric quadrature weights for E and B."""
+def build_fmr_quadrature_weights(patches, patch_runtimes, guard_cells):
+    """Build patch-major geometric quadrature weights for E and B."""
 
-    fine_volume = jnp.prod(jnp.asarray(fine_level.spacing))
-
-    parent_e_weights = tuple(
-        _component_parent_composite_weights(
-            parent_grids,
-            fine_grids,
-            locations,
-            parent_level,
-            fine_level,
-            guard_cells,
+    children = tuple(
+        tuple(candidate for candidate in patches if candidate.parent == patch.index)
+        for patch in patches
+    )
+    e_weights = []
+    b_weights = []
+    for patch, runtime, patch_children in zip(patches, patch_runtimes, children):
+        patch_e_weights = tuple(
+            _component_composite_weights(patch, patch_children, locations, guard_cells)
+            for locations in E_FIELD_LOCATIONS
         )
-        for locations in E_FIELD_LOCATIONS
-    )
-
-    fine_e_masks = _fine_e_active_masks(
-        fine_level,
-        e_coarse_to_fine_maps,
-        guard_cells,
-    )
-    fine_e_weights = tuple(fine_volume * mask for mask in fine_e_masks)
-
-    parent_b_weights = tuple(
-        _component_parent_composite_weights(
-            parent_grids,
-            fine_grids,
-            locations,
-            parent_level,
-            fine_level,
-            guard_cells,
-        ) * mask
-        for locations, mask in zip(B_FIELD_LOCATIONS, parent_b_masks)
-    )
-    fine_b_weights = tuple(fine_volume * mask for mask in fine_b_masks)
-
-    return (
-        parent_e_weights,
-        parent_b_weights,
-        tuple(fine_e_weights),
-        fine_b_weights,
-    )
+        patch_b_weights = tuple(
+            _component_composite_weights(patch, patch_children, locations, guard_cells) * mask
+            for locations, mask in zip(B_FIELD_LOCATIONS, runtime.b_active_masks)
+        )
+        e_weights.append(patch_e_weights)
+        b_weights.append(patch_b_weights)
+    return tuple(e_weights), tuple(b_weights)

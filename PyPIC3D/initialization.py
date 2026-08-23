@@ -40,8 +40,8 @@ from PyPIC3D.solvers.electrostatic.time_loop import time_loop_electrostatic
 from PyPIC3D.solvers.gr_static.time_loop import time_loop_static_metric
 from PyPIC3D.solvers.yee.fmr import (
     build_fmr_hierarchy,
-    initialize_fmr_field_levels,
-    load_fmr_levels,
+    initialize_fmr_patch_fields,
+    load_fmr_patches,
     time_loop_electrodynamic_fmr_fields,
     validate_fmr_configuration,
 )
@@ -375,16 +375,20 @@ def initialize_simulation(toml_file):
     dynamic_config["dz"] = dz
 
     root_tile_shape = _tile_shape_from_static_config(static_config)
-    fmr_levels = load_fmr_levels(config, dynamic_config, root_tile_shape)
-    fmr_enabled = bool(fmr_levels)
+    fmr_patches = load_fmr_patches(config, dynamic_config, root_tile_shape)
+    fmr_enabled = bool(fmr_patches)
     static_config["fmr_enabled"] = fmr_enabled
-    static_config["fmr_levels"] = fmr_levels
+    static_config["fmr_patches"] = fmr_patches
 
     if dynamic_config["dt"] is not None:
         print(f"Using user defined dt: {dynamic_config['dt']}")
         dt = dynamic_config["dt"]
     else:
-        cfl_spacing = fmr_levels[-1].spacing if fmr_enabled else (dx, dy, dz)
+        cfl_spacing = (
+            tuple(min(patch.spacing[axis] for patch in fmr_patches) for axis in range(3))
+            if fmr_enabled
+            else (dx, dy, dz)
+        )
         dt = courant_condition(static_config["cfl"], *cfl_spacing, SimpleNamespace(**dynamic_config))
         dynamic_config["dt"] = dt
 
@@ -458,7 +462,11 @@ def initialize_simulation(toml_file):
         int(Ny) // int(tile_shape[1]),
         int(Nz) // int(tile_shape[2]),
     )
-    static_config["field_mesh"] = make_field_mesh(tile_grid_shape)
+    static_config["field_mesh"] = (
+        fmr_patches[0].field_mesh
+        if fmr_enabled
+        else make_field_mesh(tile_grid_shape)
+    )
 
     grid_dynamic_config = convert_to_jax_compatible({
         key: value for key, value in dynamic_config.items() if key != "grids"
@@ -555,7 +563,7 @@ def initialize_simulation(toml_file):
     external_fields = (external_E, external_B)
 
     if fmr_enabled:
-        E, B, J = initialize_fmr_field_levels(
+        E, B, J = initialize_fmr_patch_fields(
             E,
             B,
             J,
@@ -563,8 +571,8 @@ def initialize_simulation(toml_file):
             dynamic_parameters,
         )
         external_fields = (
-            tuple(tuple(jnp.zeros_like(component) for component in level) for level in E),
-            tuple(tuple(jnp.zeros_like(component) for component in level) for level in B),
+            tuple(tuple(jnp.zeros_like(component) for component in patch) for patch in E),
+            tuple(tuple(jnp.zeros_like(component) for component in patch) for patch in B),
         )
 
     static_metric_state = None

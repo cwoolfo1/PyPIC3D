@@ -431,13 +431,14 @@ class TestUtilsFunctions(unittest.TestCase):
                 "particle_boundary_conditions": {"x": 0, "y": 0, "z": 0},
                 "field_mesh": object(),
                 "fmr_enabled": True,
-                "fmr_levels": (
+                "fmr_patches": (
                     None,
                     SimpleNamespace(
                         parent=0,
-                        refinement_ratio=4,
+                        refinement_ratio=2,
                         parent_start=(2, 3, 4),
                         parent_stop=(6, 7, 8),
+                        tile_shape=(4, 4, 4),
                     ),
                 ),
             })
@@ -504,12 +505,13 @@ class TestUtilsFunctions(unittest.TestCase):
             config["fmr"],
             {
                 "enabled": True,
-                "levels": [
+                "patches": [
                     {
                         "parent": 0,
-                        "refinement_ratio": 4,
+                        "refinement_ratio": 2,
                         "coarse_start": [2, 3, 4],
                         "coarse_stop": [6, 7, 8],
+                        "tile_shape": [4, 4, 4],
                     }
                 ],
             },

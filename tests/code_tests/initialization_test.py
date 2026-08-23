@@ -55,7 +55,7 @@ class TestInitializationFunctions(unittest.TestCase):
             },
             "fmr": {
                 "enabled": True,
-                "levels": [
+                "patches": [
                     {
                         "parent": 0,
                         "refinement_ratio": 2,
@@ -228,7 +228,7 @@ class TestInitializationFunctions(unittest.TestCase):
             # dump a dummy config file to tmp directory and confirm it can be read
             # in correctly
 
-    def test_initialize_simulation_builds_field_only_fmr_levels(self):
+    def test_initialize_simulation_builds_field_only_fmr_patches(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
             config["simulation_parameters"]["dt"] = 0.05
@@ -245,15 +245,15 @@ class TestInitializationFunctions(unittest.TestCase):
 
         self.assertIs(loop, time_loop_electrodynamic_fmr_fields)
         self.assertTrue(static_parameters.fmr_enabled)
-        self.assertEqual(len(static_parameters.fmr_levels), 2)
-        self.assertEqual(len(dynamic_parameters.fmr.levels), 2)
+        self.assertEqual(len(static_parameters.fmr_patches), 2)
+        self.assertEqual(len(dynamic_parameters.fmr.patches), 2)
         self.assertEqual(particles.active.shape[3], 0)
 
-        fine_level = static_parameters.fmr_levels[1]
-        self.assertEqual(fine_level.shape, (6, 6, 6))
-        self.assertEqual(fine_level.spacing, (0.5, 0.5, 0.5))
+        fine_patch = static_parameters.fmr_patches[1]
+        self.assertEqual(fine_patch.shape, (6, 6, 6))
+        self.assertEqual(fine_patch.spacing, (0.5, 0.5, 0.5))
         self.assertEqual(
-            (fine_level.lower[0], fine_level.upper[0]),
+            (fine_patch.lower[0], fine_patch.upper[0]),
             (-2.0, 1.0),
         )
 
@@ -292,7 +292,7 @@ class TestInitializationFunctions(unittest.TestCase):
             _, _, _, static_parameters, dynamic_parameters, *_ = initialize_simulation(config)
 
         self.assertNotIn("fmr_interpolation_order", static_parameters._fields)
-        interface = dynamic_parameters.fmr.interface
+        interface = dynamic_parameters.fmr.interfaces[0]
         for maps in (
             interface.e_coarse_to_fine_maps,
             interface.b_coarse_to_fine_maps,
@@ -300,18 +300,24 @@ class TestInitializationFunctions(unittest.TestCase):
             interface.b_fine_to_coarse_maps,
         ):
             for interpolation_map in maps:
-                self.assertEqual(interpolation_map.source_indices.shape[1:], (64, 3))
+                self.assertEqual(interpolation_map.source_indices.shape[1], 64)
                 self.assertEqual(interpolation_map.weights.shape[1], 64)
 
     def test_initialize_simulation_uses_finest_fmr_spacing_for_automatic_dt(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
+            config["fmr"]["patches"].append({
+                "parent": 1,
+                "refinement_ratio": 2,
+                "coarse_start": [1, 1, 1],
+                "coarse_stop": [4, 4, 4],
+            })
 
             result = initialize_simulation(config)
 
         dynamic_parameters = result[4]
         self.assertAlmostEqual(float(dynamic_parameters.dx), 1.0)
-        self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 6.0)
+        self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 12.0)
 
     def test_initialize_simulation_preserves_explicit_dt_with_fmr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -338,7 +344,7 @@ class TestInitializationFunctions(unittest.TestCase):
 
             config = self._fmr_config(tmpdir)
             config["plotting"] = {"dump_fields": True}
-            with self.assertRaisesRegex(NotImplementedError, "not level-aware"):
+            with self.assertRaisesRegex(NotImplementedError, "not patch-aware"):
                 initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
@@ -362,7 +368,7 @@ class TestInitializationFunctions(unittest.TestCase):
     def test_initialize_simulation_rejects_invalid_fmr_geometry(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
-            config["fmr"]["levels"][0]["refinement_ratio"] = 3
+            config["fmr"]["patches"][0]["refinement_ratio"] = 3
             with self.assertRaisesRegex(ValueError, "refinement_ratio = 2"):
                 initialize_simulation(config)
 
@@ -374,21 +380,21 @@ class TestInitializationFunctions(unittest.TestCase):
                         initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
-            config["fmr"]["levels"][0]["coarse_start"] = [0, 2, 2]
+            config["fmr"]["patches"][0]["coarse_start"] = [0, 2, 2]
             with self.assertRaisesRegex(ValueError, "strictly interior"):
-                initialize_simulation(config)
-
-            config = self._fmr_config(tmpdir)
-            config["simulation_parameters"]["particle_tile_nx"] = 4
-            with self.assertRaisesRegex(NotImplementedError, "one logical tile"):
                 initialize_simulation(config)
 
             for parent in (0.5, -0.5, "0", True):
                 with self.subTest(parent=parent):
                     config = self._fmr_config(tmpdir)
-                    config["fmr"]["levels"][0]["parent"] = parent
-                    with self.assertRaisesRegex(ValueError, "integer parent"):
+                    config["fmr"]["patches"][0]["parent"] = parent
+                    with self.assertRaisesRegex(ValueError, "integer patch index"):
                         initialize_simulation(config)
+
+            config = self._fmr_config(tmpdir)
+            config["fmr"]["patches"][0]["tile_shape"] = [4, 4, 4]
+            with self.assertRaisesRegex(ValueError, "divide the patch shape"):
+                initialize_simulation(config)
 
     def test_initialize_static_metric_loads_previous_fields_from_npy(self):
         with tempfile.TemporaryDirectory() as tmpdir:

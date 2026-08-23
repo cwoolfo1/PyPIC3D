@@ -1,56 +1,100 @@
-"""Fixed stagger-aware transfers for one 2:1 Yee refinement interface."""
+"""Fixed fourth-order transfers between tiled parent and child patches."""
 
 from itertools import product
 
 import jax.numpy as jnp
 
-from .grids import SINGLE_TILE_INDEX, _coordinate_tolerance, component_coordinate_axes
+from .grids import _coordinate_tolerance, patch_storage_shape
 from .types import B_FIELD_LOCATIONS, E_FIELD_LOCATIONS, FMRTransferMap
 
 
-def _closed_interface_indices(axes, bounds, tolerance):
-    coordinates = jnp.meshgrid(*axes, indexing="ij")
-    in_patch = jnp.ones(coordinates[0].shape, dtype=bool)
-    on_interface = jnp.zeros(coordinates[0].shape, dtype=bool)
-    for coordinate, (lower, upper) in zip(coordinates, bounds):
-        in_patch &= (coordinate >= lower - tolerance) & (coordinate <= upper + tolerance)
-        on_interface |= jnp.isclose(coordinate, lower, rtol=0.0, atol=tolerance)
-        on_interface |= jnp.isclose(coordinate, upper, rtol=0.0, atol=tolerance)
-    return jnp.argwhere(in_patch & on_interface).astype(jnp.int32)
+def _canonical_storage_indices(patch, guard_cells):
+    """Return owning tiled-storage addresses and logical cell indices."""
 
-
-def _strict_interior_indices(axes, bounds, tolerance):
-    coordinates = jnp.meshgrid(*axes, indexing="ij")
-    inside = jnp.ones(coordinates[0].shape, dtype=bool)
-    for coordinate, (lower, upper) in zip(coordinates, bounds):
-        inside &= (coordinate > lower + tolerance) & (coordinate < upper - tolerance)
-    return jnp.argwhere(inside).astype(jnp.int32)
-
-
-def _physical_indices(level, guard_cells):
     g = int(guard_cells)
-    shape = level.shape
-    return jnp.stack(
-        jnp.meshgrid(
-            *(jnp.arange(g, g + cells, dtype=jnp.int32) for cells in shape),
-            indexing="ij",
-        ),
-        axis=-1,
-    ).reshape((-1, 3))
+    tile_counts = tuple(cells // width for cells, width in zip(patch.shape, patch.tile_shape))
+    axes = tuple(
+        jnp.arange(width, dtype=jnp.int32)
+        for width in (*tile_counts, *patch.tile_shape)
+    )
+    indices = jnp.stack(jnp.meshgrid(*axes, indexing="ij"), axis=-1).reshape((-1, 6))
+    tiles = indices[:, :3]
+    local = indices[:, 3:]
+    storage = jnp.concatenate((tiles, local + g), axis=1)
+    logical = tiles * jnp.asarray(patch.tile_shape, dtype=jnp.int32) + local
+    return storage.astype(jnp.int32), logical.astype(jnp.int32)
 
 
-def _indices_strictly_inside(indices, axes, bounds, tolerance):
+def _storage_logical_indices(indices, patch, guard_cells):
+    g = int(guard_cells)
+    return (
+        indices[:, :3] * jnp.asarray(patch.tile_shape, dtype=jnp.int32)
+        + indices[:, 3:]
+        - g
+    )
+
+
+def _canonical_storage_from_logical(logical, patch, guard_cells):
+    g = int(guard_cells)
+    tile_shape = jnp.asarray(patch.tile_shape, dtype=jnp.int32)
+    tiles = logical // tile_shape
+    local = logical % tile_shape + g
+    return jnp.concatenate((tiles, local), axis=-1).astype(jnp.int32)
+
+
+def _flat_storage_indices(indices, patch, guard_cells):
+    shape = patch_storage_shape(patch, guard_cells)
+    return jnp.ravel_multi_index(tuple(indices[..., axis] for axis in range(6)), shape)
+
+
+def _storage_indices_from_flat(indices, patch, guard_cells):
+    shape = patch_storage_shape(patch, guard_cells)
+    return jnp.stack(jnp.unravel_index(indices, shape), axis=-1).astype(jnp.int32)
+
+
+def _logical_coordinates(patch, locations, logical):
+    coordinates = []
+    for axis, location in enumerate(locations):
+        offset = 0.5 if location == "V" else 0.0
+        coordinates.append(
+            patch.lower[axis] + (logical[:, axis] + offset) * patch.spacing[axis]
+        )
+    return tuple(coordinates)
+
+
+def _indices_strictly_inside(indices, patch, locations, bounds, guard_cells):
+    logical = _storage_logical_indices(indices, patch, guard_cells)
+    coordinates = _logical_coordinates(patch, locations, logical)
+    tolerance = _coordinate_tolerance(*coordinates)
     inside = jnp.ones(indices.shape[0], dtype=bool)
-    for axis, (lower, upper) in enumerate(bounds):
-        coordinate = axes[axis][indices[:, axis]]
+    for coordinate, (lower, upper) in zip(coordinates, bounds):
         inside &= (coordinate > lower + tolerance) & (coordinate < upper - tolerance)
     return inside
+
+
+def _closed_interface_indices(patch, locations, guard_cells):
+    storage, logical = _canonical_storage_indices(patch, guard_cells)
+    coordinates = _logical_coordinates(patch, locations, logical)
+    tolerance = _coordinate_tolerance(*coordinates)
+    on_interface = jnp.zeros(storage.shape[0], dtype=bool)
+    for coordinate, lower, upper in zip(coordinates, patch.lower, patch.upper):
+        on_interface |= jnp.isclose(coordinate, lower, rtol=0.0, atol=tolerance)
+        on_interface |= jnp.isclose(coordinate, upper, rtol=0.0, atol=tolerance)
+    return storage[on_interface]
+
+
+def _strict_interior_logical_indices(patch, locations, guard_cells):
+    storage, logical = _canonical_storage_indices(patch, guard_cells)
+    bounds = tuple(zip(patch.lower, patch.upper))
+    inside = _indices_strictly_inside(storage, patch, locations, bounds, guard_cells)
+    return logical[inside]
 
 
 def _unique_indices(*index_sets):
     nonempty = tuple(indices for indices in index_sets if indices.shape[0] != 0)
     if not nonempty:
-        return jnp.zeros((0, 3), dtype=jnp.int32)
+        width = index_sets[0].shape[1] if index_sets else 6
+        return jnp.zeros((0, width), dtype=jnp.int32)
     return jnp.unique(jnp.concatenate(nonempty, axis=0), axis=0).astype(jnp.int32)
 
 
@@ -63,8 +107,6 @@ def _nearest_indices(source_axis, source_indices, targets, width):
 
 
 def _fourth_order_lagrange_axis_stencil(source_axis, source_indices, targets):
-    """Build the four-point Lagrange stencil with O(h^4) point error."""
-
     indices = _nearest_indices(source_axis, source_indices, targets, 4)
     x = targets
     x0 = source_axis[indices[:, 0]]
@@ -79,8 +121,7 @@ def _fourth_order_lagrange_axis_stencil(source_axis, source_indices, targets):
 
 
 def _tensor_product_stencil(axis_indices, axis_weights):
-    width = axis_indices[0].shape[1]
-    donor_offsets = jnp.asarray(tuple(product(range(width), repeat=3)), dtype=jnp.int32)
+    donor_offsets = jnp.asarray(tuple(product(range(4), repeat=3)), dtype=jnp.int32)
     source_indices = jnp.stack(
         tuple(indices[:, donor_offsets[:, axis]] for axis, indices in enumerate(axis_indices)),
         axis=2,
@@ -92,21 +133,64 @@ def _tensor_product_stencil(axis_indices, axis_weights):
     return source_indices, jnp.prod(donor_weights, axis=2)
 
 
-def _build_transfer_map(source_axes, target_axes, source_indices, target_indices, axis_stencil):
-    target_coordinates = tuple(
-        target_axes[axis][target_indices[:, axis]]
+def _build_transfer_map(
+    source_patch,
+    target_patch,
+    locations,
+    source_logical_indices,
+    target_storage_indices,
+    guard_cells,
+):
+    if target_storage_indices.shape[0] == 0:
+        return FMRTransferMap(
+            jnp.zeros((0,), dtype=jnp.int32),
+            jnp.zeros((0, 64), dtype=jnp.int32),
+            jnp.zeros((0, 64)),
+        )
+
+    target_logical = _storage_logical_indices(
+        target_storage_indices,
+        target_patch,
+        guard_cells,
+    )
+    target_coordinates = _logical_coordinates(target_patch, locations, target_logical)
+
+    source_axes = tuple(
+        lower
+        + (jnp.arange(cells) + (0.5 if location == "V" else 0.0)) * spacing
+        for cells, lower, spacing, location in zip(
+            source_patch.shape,
+            source_patch.lower,
+            source_patch.spacing,
+            locations,
+        )
+    )
+    source_axis_indices = tuple(
+        jnp.unique(source_logical_indices[:, axis])
         for axis in range(3)
     )
-    source_axis_indices = tuple(jnp.unique(source_indices[:, axis]) for axis in range(3))
     axis_stencils = tuple(
-        axis_stencil(source_axes[axis], source_axis_indices[axis], target_coordinates[axis])
+        _fourth_order_lagrange_axis_stencil(
+            source_axes[axis],
+            source_axis_indices[axis],
+            target_coordinates[axis],
+        )
         for axis in range(3)
     )
-    donor_indices, weights = _tensor_product_stencil(
+    donor_logical, weights = _tensor_product_stencil(
         tuple(stencil[0] for stencil in axis_stencils),
         tuple(stencil[1] for stencil in axis_stencils),
     )
-    return FMRTransferMap(target_indices, donor_indices, weights)
+    donor_storage = _canonical_storage_from_logical(
+        donor_logical,
+        source_patch,
+        guard_cells,
+    )
+    return FMRTransferMap(
+        _flat_storage_indices(target_storage_indices, target_patch, guard_cells),
+        _flat_storage_indices(donor_storage, source_patch, guard_cells),
+        weights,
+    )
 
 
 _CURL_COMPONENT_READS = (
@@ -117,7 +201,7 @@ _CURL_COMPONENT_READS = (
 
 
 def _curl_read_indices(output_active_indices, input_component, offset):
-    """Return one field component's indices read by an active Yee curl."""
+    """Return actual tile-storage addresses read by an active Yee curl."""
 
     reads = []
     for output_component, component_reads in enumerate(_CURL_COMPONENT_READS):
@@ -125,183 +209,146 @@ def _curl_read_indices(output_active_indices, input_component, offset):
         for component, axis in component_reads:
             if component != input_component:
                 continue
-            shifted = output_indices.at[:, axis].add(offset)
+            shifted = output_indices.at[:, 3 + axis].add(offset)
             reads.extend((output_indices, shifted))
     return _unique_indices(*reads)
 
 
-def _active_component_indices(level, grids, field_locations, bounds, guard_cells, fine):
-    physical = _physical_indices(level, guard_cells)
-    result = []
-    for locations in field_locations:
-        axes = component_coordinate_axes(grids, locations)
-        tolerance = _coordinate_tolerance(*axes)
-        inside = _indices_strictly_inside(physical, axes, bounds, tolerance)
-        result.append(physical[inside] if fine else physical[~inside])
-    return tuple(result)
+def _active_component_indices(patch, masks, guard_cells):
+    storage, _ = _canonical_storage_indices(patch, guard_cells)
+    return tuple(storage[mask.reshape(-1)] for mask in masks)
 
 
 def _build_component_maps(
-    parent_level,
-    fine_level,
-    parent_grids,
-    fine_grids,
+    parent_patch,
+    child_patch,
+    parent_output_masks,
+    child_output_masks,
     field_locations,
-    curl_output_locations,
     curl_offset,
     guard_cells,
 ):
-    bounds = tuple(zip(fine_level.lower, fine_level.upper))
+    child_bounds = tuple(zip(child_patch.lower, child_patch.upper))
     parent_output_active = _active_component_indices(
-        parent_level,
-        parent_grids,
-        curl_output_locations,
-        bounds,
+        parent_patch,
+        parent_output_masks,
         guard_cells,
-        fine=False,
     )
-    fine_output_active = _active_component_indices(
-        fine_level,
-        fine_grids,
-        curl_output_locations,
-        bounds,
+    child_output_active = _active_component_indices(
+        child_patch,
+        child_output_masks,
         guard_cells,
-        fine=True,
     )
+    parent_storage, parent_logical = _canonical_storage_indices(parent_patch, guard_cells)
+
     coarse_to_fine_maps = []
     fine_to_coarse_maps = []
-    for locations in field_locations:
-        parent_axes = component_coordinate_axes(parent_grids, locations)
-        fine_axes = component_coordinate_axes(fine_grids, locations)
-        tolerance = _coordinate_tolerance(*parent_axes, *fine_axes)
-        fine_interface = _closed_interface_indices(fine_axes, bounds, tolerance)
-        fine_interior = _strict_interior_indices(fine_axes, bounds, tolerance)
-        parent_all = jnp.stack(
-            jnp.meshgrid(
-                *(jnp.arange(axis.size, dtype=jnp.int32) for axis in parent_axes),
-                indexing="ij",
-            ),
-            axis=-1,
-        ).reshape((-1, 3))
-
-        component = len(coarse_to_fine_maps)
-        fine_reads = _curl_read_indices(
-            fine_output_active,
-            component,
-            curl_offset,
+    for component, locations in enumerate(field_locations):
+        child_reads = _curl_read_indices(child_output_active, component, curl_offset)
+        child_read_is_owned = _indices_strictly_inside(
+            child_reads,
+            child_patch,
+            locations,
+            child_bounds,
+            guard_cells,
         )
-        fine_read_is_owned = _indices_strictly_inside(
-            fine_reads,
-            fine_axes,
-            bounds,
-            tolerance,
+        child_targets = _unique_indices(
+            _closed_interface_indices(child_patch, locations, guard_cells),
+            child_reads[~child_read_is_owned],
         )
-        fine_ghost = _unique_indices(fine_interface, fine_reads[~fine_read_is_owned])
 
-        # Build the coarse-to-fine stencil first.  Its covered donors, together
-        # with covered values read by the active coarse curl, define the narrow
-        # coarse ghost region that must be refreshed from the current fine
-        # solution.
         coarse_to_fine_map = _build_transfer_map(
-            parent_axes,
-            fine_axes,
-            parent_all,
-            fine_ghost,
-            _fourth_order_lagrange_axis_stencil,
+            parent_patch,
+            child_patch,
+            locations,
+            parent_logical,
+            child_targets,
+            guard_cells,
         )
-        fine_ghost_donors = jnp.unique(
-            coarse_to_fine_map.source_indices.reshape((-1, 3)),
-            axis=0,
+        donor_storage = _storage_indices_from_flat(
+            coarse_to_fine_map.source_indices.reshape((-1,)),
+            parent_patch,
+            guard_cells,
         )
-        covered_fine_ghost_donors = fine_ghost_donors[
+        covered_donors = donor_storage[
             _indices_strictly_inside(
-                fine_ghost_donors,
-                parent_axes,
-                bounds,
-                tolerance,
+                donor_storage,
+                parent_patch,
+                locations,
+                child_bounds,
+                guard_cells,
             )
         ]
 
-        parent_reads = _curl_read_indices(
-            parent_output_active,
-            component,
-            curl_offset,
-        )
+        parent_reads = _curl_read_indices(parent_output_active, component, curl_offset)
         covered_parent_reads = parent_reads[
             _indices_strictly_inside(
                 parent_reads,
-                parent_axes,
-                bounds,
-                tolerance,
+                parent_patch,
+                locations,
+                child_bounds,
+                guard_cells,
             )
         ]
-        coarse_ghost = _unique_indices(
-            covered_fine_ghost_donors,
-            covered_parent_reads,
+        covered_logical = _storage_logical_indices(
+            _unique_indices(covered_donors, covered_parent_reads),
+            parent_patch,
+            guard_cells,
+        )
+        coarse_targets = _canonical_storage_from_logical(
+            jnp.unique(covered_logical, axis=0),
+            parent_patch,
+            guard_cells,
         )
 
-        # Four-point Lagrange values leave O(h^4) transfer error before either
-        # Yee curl.  The fine-to-coarse map reads only fine-owned values; the
-        # coarse-to-fine map reads only coarse-owned or refreshed ghost values.
         fine_to_coarse_map = _build_transfer_map(
-            fine_axes,
-            parent_axes,
-            fine_interior,
-            coarse_ghost,
-            _fourth_order_lagrange_axis_stencil,
+            child_patch,
+            parent_patch,
+            locations,
+            _strict_interior_logical_indices(child_patch, locations, guard_cells),
+            coarse_targets,
+            guard_cells,
         )
-
         coarse_to_fine_maps.append(coarse_to_fine_map)
         fine_to_coarse_maps.append(fine_to_coarse_map)
+
     return tuple(coarse_to_fine_maps), tuple(fine_to_coarse_maps)
 
 
-def build_e_transfer_maps(parent_level, fine_level, parent_grids, fine_grids, guard_cells):
+def build_e_transfer_maps(parent_patch, child_patch, parent_runtime, child_runtime, guard_cells):
     return _build_component_maps(
-        parent_level,
-        fine_level,
-        parent_grids,
-        fine_grids,
+        parent_patch,
+        child_patch,
+        parent_runtime.b_active_masks,
+        child_runtime.b_active_masks,
         E_FIELD_LOCATIONS,
-        B_FIELD_LOCATIONS,
         1,
         guard_cells,
     )
 
 
-def build_b_transfer_maps(parent_level, fine_level, parent_grids, fine_grids, guard_cells):
+def build_b_transfer_maps(parent_patch, child_patch, parent_runtime, child_runtime, guard_cells):
     return _build_component_maps(
-        parent_level,
-        fine_level,
-        parent_grids,
-        fine_grids,
+        parent_patch,
+        child_patch,
+        parent_runtime.e_active_masks,
+        child_runtime.e_active_masks,
         B_FIELD_LOCATIONS,
-        E_FIELD_LOCATIONS,
         -1,
         guard_cells,
     )
 
 
 def _apply_component_map(source_component, target_component, transfer_map):
-    source = transfer_map.source_indices
-    source_values = source_component[
-        *SINGLE_TILE_INDEX,
-        source[:, :, 0],
-        source[:, :, 1],
-        source[:, :, 2],
-    ]
+    source_values = source_component.reshape((-1,))[transfer_map.source_indices]
     values = jnp.sum(transfer_map.weights * source_values, axis=1)
-    target = transfer_map.target_indices
-    return target_component.at[
-        *SINGLE_TILE_INDEX,
-        target[:, 0],
-        target[:, 1],
-        target[:, 2],
-    ].set(values, unique_indices=True)
+    target_flat = target_component.reshape((-1,))
+    target_flat = target_flat.at[transfer_map.target_indices].set(values, unique_indices=True)
+    return target_flat.reshape(target_component.shape)
 
 
 def interpolate_coarse_to_fine(coarse_fields, fine_fields, interpolation_maps):
-    """Interpolate a staggered field into fine refinement ghost cells."""
+    """Interpolate a staggered parent field into child-interface storage."""
 
     return tuple(
         _apply_component_map(coarse, fine, interpolation_map)
@@ -314,7 +361,7 @@ def interpolate_coarse_to_fine(coarse_fields, fine_fields, interpolation_maps):
 
 
 def interpolate_fine_to_coarse(fine_fields, coarse_fields, interpolation_maps):
-    """Interpolate a staggered field into covered coarse ghost cells."""
+    """Interpolate a staggered child field into covered parent storage."""
 
     return tuple(
         _apply_component_map(fine, coarse, interpolation_map)

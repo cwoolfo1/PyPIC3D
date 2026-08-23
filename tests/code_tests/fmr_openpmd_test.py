@@ -10,39 +10,47 @@ import openpmd_api as io
 
 from PyPIC3D.diagnostics.async_writer import AsyncFMROpenPMDFieldWriter
 from PyPIC3D.diagnostics import fmr_openpmd
-from PyPIC3D.solvers.yee.fmr import load_fmr_levels
+from PyPIC3D.solvers.yee.fmr import load_fmr_patches
 
 
 jax.config.update("jax_enable_x64", True)
 
 
-def _fmr_levels():
+def _fmr_patches():
     config = {
         "fmr": {
             "enabled": True,
-            "levels": [{
-                "parent": 0,
-                "refinement_ratio": 2,
-                "coarse_start": [1, 1, 1],
-                "coarse_stop": [4, 4, 4],
-            }],
+            "patches": [
+                {
+                    "parent": 0,
+                    "refinement_ratio": 2,
+                    "coarse_start": [1, 1, 1],
+                    "coarse_stop": [4, 4, 4],
+                },
+                {
+                    "parent": 0,
+                    "refinement_ratio": 2,
+                    "coarse_start": [5, 5, 5],
+                    "coarse_stop": [8, 8, 8],
+                },
+            ],
         }
     }
     geometry = {
-        "Nx": 5,
-        "Ny": 5,
-        "Nz": 5,
+        "Nx": 9,
+        "Ny": 9,
+        "Nz": 9,
         "dx": 0.5,
         "dy": 1.0,
         "dz": 1.5,
         "x_min": 2.0,
-        "x_max": 4.5,
+        "x_max": 6.5,
         "y_min": -3.0,
-        "y_max": 2.0,
+        "y_max": 6.0,
         "z_min": 5.0,
-        "z_max": 12.5,
+        "z_max": 18.5,
     }
-    return load_fmr_levels(config, geometry, root_tile_shape=(5, 5, 5))
+    return load_fmr_patches(config, geometry, root_tile_shape=(9, 9, 9))
 
 
 def _component(level, guard_cells, value_offset):
@@ -79,7 +87,7 @@ def _read_patch(path, step):
 class FMROpenPMDTests(unittest.TestCase):
 
     def _write_step(self, output_dir, levels, field_map, step, physical_time):
-        static_parameters = SimpleNamespace(fmr_levels=levels, guard_cells=2)
+        static_parameters = SimpleNamespace(fmr_patches=levels, guard_cells=2)
         dynamic_parameters = SimpleNamespace(dt=0.1)
         writer = AsyncFMROpenPMDFieldWriter(
             output_dir=output_dir,
@@ -97,7 +105,7 @@ class FMROpenPMDTests(unittest.TestCase):
         writer.close()
 
     def test_fmr_patch_series_preserves_geometry_staggering_and_field_data(self):
-        levels = _fmr_levels()
+        levels = _fmr_patches()
         patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
         field_map = _field_map(levels)
         original_fields = tuple(
@@ -112,14 +120,14 @@ class FMROpenPMDTests(unittest.TestCase):
 
             mesh_names = []
             for patch in patches:
-                level = patch.level
+                level = patch.patch
                 filename = fmr_openpmd.fmr_iteration_filename(patch, 0)
                 series, iteration = _read_patch(os.path.join(output_dir, filename), step=0)
                 mesh_names.append(set(iteration.meshes))
 
                 self.assertEqual(mesh_names[-1], {"E", "B", "J"})
-                self.assertEqual(int(iteration.get_attribute("fmrLevel")), level.index)
-                self.assertEqual(int(iteration.get_attribute("fmrPatch")), 0)
+                self.assertEqual(int(iteration.get_attribute("fmrLevel")), level.depth)
+                self.assertEqual(int(iteration.get_attribute("fmrPatch")), level.index)
                 self.assertEqual(int(iteration.get_attribute("fmrParent")), level.parent)
                 self.assertEqual(
                     int(iteration.get_attribute("refinementRatio")),
@@ -171,13 +179,14 @@ class FMROpenPMDTests(unittest.TestCase):
                 np.testing.assert_array_equal(np.asarray(stored), expected)
                 series.close()
 
-            self.assertEqual(mesh_names[0], mesh_names[1])
-            np.testing.assert_allclose(levels[1].spacing, np.asarray(levels[0].spacing)/2)
-            np.testing.assert_allclose(
-                levels[1].lower,
-                np.asarray(levels[0].lower)
-                + np.asarray(levels[1].parent_start)*np.asarray(levels[0].spacing),
-            )
+            self.assertTrue(all(names == mesh_names[0] for names in mesh_names[1:]))
+            for level in levels[1:]:
+                np.testing.assert_allclose(level.spacing, np.asarray(levels[0].spacing)/2)
+                np.testing.assert_allclose(
+                    level.lower,
+                    np.asarray(levels[0].lower)
+                    + np.asarray(level.parent_start)*np.asarray(levels[0].spacing),
+                )
 
         for original, current in zip(
             original_fields,
@@ -191,7 +200,7 @@ class FMROpenPMDTests(unittest.TestCase):
             np.testing.assert_array_equal(current, original)
 
     def test_viewer_helpers_are_relative_ordered_and_restart_safe(self):
-        levels = _fmr_levels()
+        levels = _fmr_patches()
         patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
         field_map = _field_map(levels)
 
@@ -223,13 +232,15 @@ class FMROpenPMDTests(unittest.TestCase):
             manifest_path = os.path.join(output_dir, "fields.visit")
             with open(manifest_path) as input_file:
                 expected = (
-                    "!NBLOCKS 2\n"
+                    "!NBLOCKS 3\n"
                     "!TIME 0.0\n"
                     "fields_level_00_patch_000_00000000.opmd\n"
-                    "fields_level_01_patch_000_00000000.opmd\n"
+                    "fields_level_01_patch_001_00000000.opmd\n"
+                    "fields_level_01_patch_002_00000000.opmd\n"
                     "!TIME 0.1\n"
                     "fields_level_00_patch_000_00000001.opmd\n"
-                    "fields_level_01_patch_000_00000001.opmd\n"
+                    "fields_level_01_patch_001_00000001.opmd\n"
+                    "fields_level_01_patch_002_00000001.opmd\n"
                 )
                 self.assertEqual(input_file.read(), expected)
 
@@ -243,10 +254,10 @@ class FMROpenPMDTests(unittest.TestCase):
                 self.assertEqual(input_file.read(), expected)
 
     def test_fmr_writer_assembles_multiple_tiled_chunks_per_patch(self):
-        root, fine = _fmr_levels()
-        root = root._replace(tile_shape=(1, 5, 5))
-        fine = fine._replace(tile_shape=(3, 6, 6))
-        levels = (root, fine)
+        root, *children = _fmr_patches()
+        root = root._replace(tile_shape=(3, 9, 9))
+        children = tuple(child._replace(tile_shape=(3, 6, 6)) for child in children)
+        levels = (root, *children)
         patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
         field_map = _field_map(levels)
 
@@ -259,9 +270,9 @@ class FMROpenPMDTests(unittest.TestCase):
                 stored = iteration.meshes["E"]["x"].load_chunk()
                 series.flush()
 
-                source = np.asarray(field_map["E"][patch.level.index][0])
+                source = np.asarray(field_map["E"][patch.patch.index][0])
                 tile_grid = source.shape[:3]
-                expected = np.empty(patch.level.shape, dtype=source.dtype)
+                expected = np.empty(patch.patch.shape, dtype=source.dtype)
                 for i in range(tile_grid[0]):
                     for j in range(tile_grid[1]):
                         for k in range(tile_grid[2]):
@@ -277,7 +288,7 @@ class FMROpenPMDTests(unittest.TestCase):
                 series.close()
 
     def test_viewer_helpers_reject_conflicting_alias_and_topology(self):
-        levels = _fmr_levels()
+        levels = _fmr_patches()
         patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
         root_patch = patches[0]
 
@@ -298,7 +309,7 @@ class FMROpenPMDTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as output_dir:
             with open(os.path.join(output_dir, "fields.visit"), "w") as output_file:
-                output_file.write("!NBLOCKS 3\n")
+                output_file.write("!NBLOCKS 2\n")
 
             with self.assertRaisesRegex(ValueError, "topology"):
                 fmr_openpmd.update_fmr_visit_manifest(

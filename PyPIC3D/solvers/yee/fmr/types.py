@@ -1,4 +1,4 @@
-"""Geometry and runtime records for the single-patch field-only FMR solver."""
+"""Geometry and runtime records for the field-only FMR patch tree."""
 
 from typing import NamedTuple
 
@@ -11,10 +11,11 @@ E_FIELD_LOCATIONS = (("V", "C", "C"), ("C", "V", "C"), ("C", "C", "V"))
 B_FIELD_LOCATIONS = (("C", "V", "V"), ("V", "C", "V"), ("V", "V", "C"))
 
 
-class FMRLevel(NamedTuple):
-    """Hashable geometry for one fixed refinement level."""
+class FMRPatch(NamedTuple):
+    """Hashable geometry and device layout for one fixed refinement patch."""
 
     index: int
+    depth: int
     parent: int
     refinement_ratio: int
     parent_start: tuple
@@ -24,6 +25,7 @@ class FMRLevel(NamedTuple):
     lower: tuple
     upper: tuple
     tile_shape: tuple
+    field_mesh: object
 
 
 class FMRTransferMap(NamedTuple):
@@ -34,8 +36,8 @@ class FMRTransferMap(NamedTuple):
     weights: jax.Array
 
 
-class FMRLevelRuntime(NamedTuple):
-    """Grids and active degrees of freedom for one level."""
+class FMRPatchRuntime(NamedTuple):
+    """Grids and active degrees of freedom for one patch."""
 
     grids: GridParameters
     e_active_masks: tuple
@@ -43,8 +45,10 @@ class FMRLevelRuntime(NamedTuple):
 
 
 class FMRInterfaceData(NamedTuple):
-    """Bidirectional E/B transfers across the one coarse-fine interface."""
+    """Bidirectional E/B transfers across one parent-child interface."""
 
+    parent: int
+    child: int
     e_coarse_to_fine_maps: tuple
     b_coarse_to_fine_maps: tuple
     e_fine_to_coarse_maps: tuple
@@ -52,7 +56,7 @@ class FMRInterfaceData(NamedTuple):
 
 
 class FMRHierarchy(NamedTuple):
-    """Runtime data for one root, one fine level, and their interface."""
+    """Runtime data for the ordered patch tree and its interfaces."""
 
-    levels: tuple
-    interface: FMRInterfaceData
+    patches: tuple
+    interfaces: tuple

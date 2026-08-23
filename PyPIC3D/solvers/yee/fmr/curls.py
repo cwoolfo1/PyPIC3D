@@ -1,9 +1,8 @@
-"""Explicit two-level Yee curls for the field-only FMR solver."""
+"""Explicit Yee curls over the synchronized FMR patch tree."""
 
-from PyPIC3D.boundary_conditions import ghost_cells
 from PyPIC3D.solvers.yee.first_order_yee import _forward_difference
 
-from .transfers import interpolate_coarse_to_fine, interpolate_fine_to_coarse
+from .hierarchy import synchronize_b_patches, synchronize_e_patches
 
 
 def _backward_difference(field, axis, spacing, guard_cells):
@@ -69,79 +68,41 @@ def _curl_b_to_e(B, spacing, guard_cells):
     return curl_x, curl_y, curl_z
 
 
-def _synchronize_curl_inputs(
-    field_levels,
-    fine_to_coarse_maps,
-    coarse_to_fine_maps,
-    static_parameters,
-):
-    """Refresh every coarse/fine value read by an active composite curl."""
+def fmr_curl_e_to_b(E_patches, static_parameters, dynamic_parameters):
+    """Apply the explicit composite E-to-B curl on every active patch."""
 
     g = int(static_parameters.guard_cells)
-    coarse, fine = field_levels
-    coarse = interpolate_fine_to_coarse(fine, coarse, fine_to_coarse_maps)
-    coarse = ghost_cells.update_tiled_vector_ghost_cells(
-        coarse,
+    E_work = synchronize_e_patches(
+        E_patches,
         static_parameters,
-        g,
+        dynamic_parameters,
     )
-    fine = interpolate_coarse_to_fine(coarse, fine, coarse_to_fine_maps)
-    return coarse, fine
+    curls = []
+    for patch, runtime, E_patch in zip(
+        static_parameters.fmr_patches,
+        dynamic_parameters.fmr.patches,
+        E_work,
+    ):
+        curl = _curl_e_to_b(E_patch, patch.spacing, g)
+        curls.append(tuple(mask * component for mask, component in zip(runtime.b_active_masks, curl)))
+    return tuple(curls)
 
 
-def fmr_curl_e_to_b(E_levels, static_parameters, dynamic_parameters):
-    """Apply the explicit composite E-to-B curl on the root and fine patch."""
+def fmr_curl_b_to_e(B_patches, static_parameters, dynamic_parameters):
+    """Apply the explicit composite B-to-E curl on every active patch."""
 
     g = int(static_parameters.guard_cells)
-    parent_level, fine_level = static_parameters.fmr_levels
-    parent_runtime, fine_runtime = dynamic_parameters.fmr.levels
-    interface = dynamic_parameters.fmr.interface
-
-    E0_work, E1_work = _synchronize_curl_inputs(
-        E_levels,
-        interface.e_fine_to_coarse_maps,
-        interface.e_coarse_to_fine_maps,
+    B_work = synchronize_b_patches(
+        B_patches,
         static_parameters,
+        dynamic_parameters,
     )
-
-    curl0 = _curl_e_to_b(E0_work, parent_level.spacing, g)
-    curl1 = _curl_e_to_b(E1_work, fine_level.spacing, g)
-
-    curl0 = tuple(
-        mask * component
-        for mask, component in zip(parent_runtime.b_active_masks, curl0)
-    )
-    curl1 = tuple(
-        mask * component
-        for mask, component in zip(fine_runtime.b_active_masks, curl1)
-    )
-    return curl0, curl1
-
-
-def fmr_curl_b_to_e(B_levels, static_parameters, dynamic_parameters):
-    """Apply the explicit composite B-to-E curl on the root and fine patch."""
-
-    g = int(static_parameters.guard_cells)
-    parent_level, fine_level = static_parameters.fmr_levels
-    parent_runtime, fine_runtime = dynamic_parameters.fmr.levels
-    interface = dynamic_parameters.fmr.interface
-
-    B0_work, B1_work = _synchronize_curl_inputs(
-        B_levels,
-        interface.b_fine_to_coarse_maps,
-        interface.b_coarse_to_fine_maps,
-        static_parameters,
-    )
-
-    curl0 = _curl_b_to_e(B0_work, parent_level.spacing, g)
-    curl1 = _curl_b_to_e(B1_work, fine_level.spacing, g)
-
-    curl0 = tuple(
-        mask * component
-        for mask, component in zip(parent_runtime.e_active_masks, curl0)
-    )
-    curl1 = tuple(
-        mask * component
-        for mask, component in zip(fine_runtime.e_active_masks, curl1)
-    )
-    return curl0, curl1
+    curls = []
+    for patch, runtime, B_patch in zip(
+        static_parameters.fmr_patches,
+        dynamic_parameters.fmr.patches,
+        B_work,
+    ):
+        curl = _curl_b_to_e(B_patch, patch.spacing, g)
+        curls.append(tuple(mask * component for mask, component in zip(runtime.e_active_masks, curl)))
+    return tuple(curls)
