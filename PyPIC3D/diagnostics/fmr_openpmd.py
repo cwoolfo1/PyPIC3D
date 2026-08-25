@@ -25,7 +25,7 @@ class FMRPatchDescriptor:
 
 
 def build_fmr_patch_descriptors(patches, guard_cells, dtype=np.float64):
-    """Build the ordered output topology for the FMR patch tree."""
+    """Build the ordered root-plus-auxiliary FMR output topology."""
 
     for patch in patches[1:]:
         parent = patches[patch.parent]

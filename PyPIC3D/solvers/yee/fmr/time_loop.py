@@ -1,77 +1,20 @@
-"""Field updates and global B-E-B timestep orchestration for FMR."""
+"""Independent root/fine/coarse B-E-B evolution for WarpX-style FMR."""
 
-from PyPIC3D.boundary_conditions import ghost_cells
-from PyPIC3D.boundary_conditions.grid_and_stencil import BC_CONDUCTING
+import jax.numpy as jnp
 
-from .curls import fmr_curl_b_to_e, fmr_curl_e_to_b
-from .hierarchy import synchronize_b_patches, synchronize_e_patches
+from PyPIC3D.solvers.yee.first_order_yee import update_B, update_E
 
-
-def update_B_fmr(E_patches, B_patches, static_parameters, dynamic_parameters):
-    """Advance every active FMR B patch by the leapfrog half step."""
-
-    g = int(static_parameters.guard_cells)
-    active = slice(g, -g)
-    curl_E_patches = fmr_curl_e_to_b(E_patches, static_parameters, dynamic_parameters)
-    dt = dynamic_parameters.dt / 2
-
-    updated_patches = []
-    for B_patch, curl_patch in zip(B_patches, curl_E_patches):
-        updated_components = []
-        for component, curl_component in zip(B_patch, curl_patch):
-            component = component.at[:, :, :, active, active, active].add(-dt * curl_component)
-            updated_components.append(component)
-        updated_patches.append(tuple(updated_components))
-    return synchronize_b_patches(tuple(updated_patches), static_parameters, dynamic_parameters)
+from .hierarchy import (
+    _replicate_patch_pair,
+    _solver_dynamic_parameters,
+    _solver_static_parameters,
+    compose_fmr_auxiliary_fields,
+)
+from .types import FMRPatchPairState, FMRState
 
 
-def _apply_root_conducting_boundaries(E0, static_parameters):
-    Ex, Ey, Ez = E0
-    g = int(static_parameters.guard_cells)
-    bc_x, bc_y, bc_z = static_parameters.boundary_conditions
-
-    if int(bc_x) == BC_CONDUCTING:
-        Ey = ghost_cells.apply_tiled_zero_boundary(Ey, static_parameters, axis=0, num_guard_cells=g)
-        Ez = ghost_cells.apply_tiled_zero_boundary(Ez, static_parameters, axis=0, num_guard_cells=g)
-    if int(bc_y) == BC_CONDUCTING:
-        Ex = ghost_cells.apply_tiled_zero_boundary(Ex, static_parameters, axis=1, num_guard_cells=g)
-        Ez = ghost_cells.apply_tiled_zero_boundary(Ez, static_parameters, axis=1, num_guard_cells=g)
-    if int(bc_z) == BC_CONDUCTING:
-        Ex = ghost_cells.apply_tiled_zero_boundary(Ex, static_parameters, axis=2, num_guard_cells=g)
-        Ey = ghost_cells.apply_tiled_zero_boundary(Ey, static_parameters, axis=2, num_guard_cells=g)
-    return Ex, Ey, Ez
-
-
-def update_E_fmr(E_patches, B_patches, J_patches, static_parameters, dynamic_parameters):
-    """Advance active FMR E patches with the explicit composite reverse curl."""
-
-    g = int(static_parameters.guard_cells)
-    active = slice(g, -g)
-    curl_B_patches = fmr_curl_b_to_e(
-        B_patches,
-        static_parameters,
-        dynamic_parameters,
-    )
-    dt = dynamic_parameters.dt
-    C = dynamic_parameters.C
-    eps = dynamic_parameters.eps
-
-    updated_patches = []
-    for E_patch, J_patch, curl_patch in zip(E_patches, J_patches, curl_B_patches):
-        updated_components = []
-        for component, current, curl_component in zip(E_patch, J_patch, curl_patch):
-            component = component.at[:, :, :, active, active, active].add(
-                dt * (C**2 * curl_component - current[:, :, :, active, active, active] / eps)
-            )
-            updated_components.append(component)
-        updated_patches.append(tuple(updated_components))
-
-    E0 = _apply_root_conducting_boundaries(updated_patches[0], static_parameters)
-    return synchronize_e_patches(
-        (E0, *updated_patches[1:]),
-        static_parameters,
-        dynamic_parameters,
-    )
+def _zero_current(E):
+    return tuple(jnp.zeros_like(component) for component in E)
 
 
 def time_loop_electrodynamic_fmr_fields(
@@ -81,14 +24,134 @@ def time_loop_electrodynamic_fmr_fields(
     static_parameters,
     dynamic_parameters,
 ):
-    """Advance the field-only FMR state with one global B-E-B timestep."""
+    """Advance one root and one PML-terminated fine/coarse correction pair."""
 
     del species_config
-    E, B, J, rho, phi, external_fields, pml_state, overflow = fields
+    E_patches, B_patches, J_patches, rho, phi, external_fields, fmr_state, overflow = fields
+    E_root, _E_aux = E_patches
+    B_root, _B_aux = B_patches
+    J_root, J_aux = J_patches
+    J_root = _zero_current(E_root)
+    J_aux = _zero_current(_E_aux)
 
-    B = update_B_fmr(E, B, static_parameters, dynamic_parameters)
-    E = update_E_fmr(E, B, J, static_parameters, dynamic_parameters)
-    B = update_B_fmr(E, B, static_parameters, dynamic_parameters)
+    patch = static_parameters.fmr_patches[1]
+    runtime = dynamic_parameters.fmr.patches[1]
+    pair = fmr_state.patch_pair
 
-    fields = (E, B, J, rho, phi, external_fields, pml_state, overflow)
+    fine_static = _solver_static_parameters(static_parameters, patch.fine_solver)
+    coarse_static = _solver_static_parameters(static_parameters, patch.coarse_solver)
+    fine_dynamic = _solver_dynamic_parameters(
+        dynamic_parameters,
+        patch.fine_solver,
+        runtime.fine_grids,
+    )
+    coarse_dynamic = _solver_dynamic_parameters(
+        dynamic_parameters,
+        patch.coarse_solver,
+        runtime.coarse_grids,
+    )
+
+    # Faraday half step on every independent Maxwell grid.
+    B_root, root_pml = update_B(
+        E_root,
+        B_root,
+        static_parameters,
+        dynamic_parameters,
+        fmr_state.root_pml,
+    )
+    B_fine, fine_pml = update_B(
+        pair.E_fine,
+        pair.B_fine,
+        fine_static,
+        fine_dynamic,
+        pair.fine_pml,
+    )
+    B_coarse, coarse_pml = update_B(
+        pair.E_coarse,
+        pair.B_coarse,
+        coarse_static,
+        coarse_dynamic,
+        pair.coarse_pml,
+    )
+
+    # Ampere full step. The correction currents stay zero in the field-only phase.
+    E_root, root_pml = update_E(
+        E_root,
+        B_root,
+        J_root,
+        static_parameters,
+        dynamic_parameters,
+        root_pml,
+    )
+    E_fine, fine_pml = update_E(
+        pair.E_fine,
+        B_fine,
+        _zero_current(pair.E_fine),
+        fine_static,
+        fine_dynamic,
+        fine_pml,
+    )
+    E_coarse, coarse_pml = update_E(
+        pair.E_coarse,
+        B_coarse,
+        _zero_current(pair.E_coarse),
+        coarse_static,
+        coarse_dynamic,
+        coarse_pml,
+    )
+
+    # Complete the leapfrog magnetic update on all three grids.
+    B_root, root_pml = update_B(
+        E_root,
+        B_root,
+        static_parameters,
+        dynamic_parameters,
+        root_pml,
+    )
+    B_fine, fine_pml = update_B(
+        E_fine,
+        B_fine,
+        fine_static,
+        fine_dynamic,
+        fine_pml,
+    )
+    B_coarse, coarse_pml = update_B(
+        E_coarse,
+        B_coarse,
+        coarse_static,
+        coarse_dynamic,
+        coarse_pml,
+    )
+
+    pair = FMRPatchPairState(
+        E_fine=E_fine,
+        B_fine=B_fine,
+        E_coarse=E_coarse,
+        B_coarse=B_coarse,
+        fine_pml=fine_pml,
+        coarse_pml=coarse_pml,
+    )
+    local_fmr_state = FMRState(root_pml=root_pml, patch_pair=pair)
+    E_aux, B_aux = compose_fmr_auxiliary_fields(
+        E_root,
+        B_root,
+        local_fmr_state,
+        static_parameters,
+        dynamic_parameters,
+    )
+    fmr_state = FMRState(
+        root_pml=root_pml,
+        patch_pair=_replicate_patch_pair(pair, static_parameters.field_mesh)
+    )
+
+    fields = (
+        (E_root, E_aux),
+        (B_root, B_aux),
+        (J_root, J_aux),
+        rho,
+        phi,
+        external_fields,
+        fmr_state,
+        overflow,
+    )
     return particles, fields

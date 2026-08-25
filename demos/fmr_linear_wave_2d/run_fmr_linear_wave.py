@@ -22,9 +22,9 @@ from PyPIC3D.initialization import initialize_simulation
 from PyPIC3D.solvers.yee.fmr import (
     B_FIELD_LOCATIONS,
     E_FIELD_LOCATIONS,
-    synchronize_e_levels,
+    initialize_fmr_fields_from_root,
 )
-from PyPIC3D.solvers.yee.fmr.grids import component_coordinate_axes
+from PyPIC3D.solvers.yee.fmr.grids import component_tiled_coordinates
 
 
 CONFIG_PATH = DEMO_DIR / "fmr_linear_wave_2d.toml"
@@ -33,12 +33,7 @@ CONFIG_PATH = DEMO_DIR / "fmr_linear_wave_2d.toml"
 def component_coordinates(grids, locations):
     """Return broadcastable coordinates for one live Yee component grid."""
 
-    x_axis, y_axis, z_axis = component_coordinate_axes(grids, locations)
-    return (
-        x_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis, jnp.newaxis],
-        y_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis],
-        z_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :],
-    )
+    return component_tiled_coordinates(grids, locations)
 
 
 def linear_wave_fields(grids, wave_speed):
@@ -65,40 +60,35 @@ def linear_wave_fields(grids, wave_speed):
 
 
 def initialize_linear_wave(fields, static_parameters, dynamic_parameters):
-    """Populate both FMR levels at t=0 without changing the production layout."""
+    """Seed the root wave, then construct the fine/coarse correction pair."""
 
-    E_levels, B_levels = fields[:2]
+    E_root = fields[0][0]
+    B_root = fields[1][0]
+    J_root = fields[2][0]
     g = int(static_parameters.guard_cells)
     active = slice(g, -g)
+    exact_E, exact_B = linear_wave_fields(dynamic_parameters.grids, dynamic_parameters.C)
 
-    initialized_E = []
-    initialized_B = []
-    for E_level, B_level, level_data in zip(
-        E_levels,
-        B_levels,
-        dynamic_parameters.fmr.levels,
-    ):
-        exact_E, exact_B = linear_wave_fields(level_data.grids, dynamic_parameters.C)
-
-        initialized_E.append(tuple(
-            component.at[:, :, :, active, active, active].set(
-                exact[:, :, :, active, active, active]
-            )
-            for component, exact in zip(E_level, exact_E)
-        ))
-        initialized_B.append(tuple(
-            component.at[:, :, :, active, active, active].set(
-                exact[:, :, :, active, active, active] * active_mask
-            )
-            for component, exact, active_mask in zip(
-                B_level,
-                exact_B,
-                level_data.b_active_masks,
-            )
-        ))
-
-    E_levels = synchronize_e_levels(tuple(initialized_E), dynamic_parameters)
-    return (E_levels, tuple(initialized_B), *fields[2:])
+    E_root = tuple(
+        component.at[:, :, :, active, active, active].set(
+            exact[:, :, :, active, active, active]
+        )
+        for component, exact in zip(E_root, exact_E)
+    )
+    B_root = tuple(
+        component.at[:, :, :, active, active, active].set(
+            exact[:, :, :, active, active, active]
+        )
+        for component, exact in zip(B_root, exact_B)
+    )
+    E, B, J, fmr_state = initialize_fmr_fields_from_root(
+        E_root,
+        B_root,
+        J_root,
+        static_parameters,
+        dynamic_parameters,
+    )
+    return (E, B, J, *fields[3:6], fmr_state, fields[7])
 
 
 def run_demo(output_dir=None, number_of_steps=None):
@@ -147,10 +137,10 @@ def run_demo(output_dir=None, number_of_steps=None):
         for timestep in tqdm(range(number_of_steps), desc="FMR linear wave"):
             if timestep % plotting_interval == 0:
                 plot_num = timestep // plotting_interval
-                E_levels, B_levels, J_levels = fields[:3]
+                E_patches, B_patches, J_patches = fields[:3]
                 enqueue_fmr_openpmd_field_output(
                     field_writer,
-                    {"E": E_levels, "B": B_levels, "J": J_levels},
+                    {"E": E_patches, "B": B_patches, "J": J_patches},
                     dynamic_parameters,
                     plot_num,
                     timestep,

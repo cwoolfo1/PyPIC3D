@@ -1,19 +1,19 @@
-# Small z-invariant x-y plane wave on one static FMR refinement level.
+# Small z-invariant x-y plane wave on one PML-terminated FMR patch pair.
 [simulation_parameters]
-name = "Single-level FMR 2D linear wave"
+name = "WarpX-style field-only FMR 2D linear wave"
 solver = "electrodynamic_yee"
 
 Nx = 32
 Ny = 32
-Nz = 5
+Nz = 12
 x_min = 0.0
 x_max = 1.0
 y_min = 0.0
 y_max = 1.0
 z_min = 0.0
-z_max = 5.0
+z_max = 12.0
 
-Nt = 64
+Nt = 300
 cfl = 0.8
 C = 1.0
 eps = 1.0
@@ -25,10 +25,10 @@ z_bc = "periodic"
 guard_cells = 2
 shape_factor = 1
 
-# The first FMR implementation requires one root tile.
+# The root keeps ordinary tiling; correction grids are single-tile.
 particle_tile_nx = 32
 particle_tile_ny = 32
-particle_tile_nz = 5
+particle_tile_nz = 12
 
 [plotting]
 plot_openpmd_fields = true
@@ -37,9 +37,12 @@ openpmd_field_queue_size = 2
 
 [fmr]
 enabled = true
+pml_cells = [8, 8, 4]
+pml_order = 3.0
+pml_target_reflection = 1.0e-8
 
-[[fmr.levels]]
+[[fmr.patches]]
 parent = 0
 refinement_ratio = 2
-coarse_start = [8, 8, 1]
-coarse_stop = [24, 24, 4]
+coarse_start = [8, 8, 4]
+coarse_stop = [24, 24, 8]

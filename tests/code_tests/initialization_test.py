@@ -18,6 +18,7 @@ from PyPIC3D.initialization import (
 from PyPIC3D.solvers.electrostatic.time_loop import time_loop_electrostatic
 from PyPIC3D.solvers.gr_static.time_loop import time_loop_static_metric
 from PyPIC3D.solvers.yee.fmr import time_loop_electrodynamic_fmr_fields
+from PyPIC3D.solvers.yee.fmr.types import FMRState
 from PyPIC3D.solvers.yee.time_loop import time_loop_electrodynamic
 from PyPIC3D.boundary_conditions.grid_and_stencil import (
     BC_ABSORBING,
@@ -55,12 +56,13 @@ class TestInitializationFunctions(unittest.TestCase):
             },
             "fmr": {
                 "enabled": True,
+                "pml_cells": [2, 2, 2],
                 "patches": [
                     {
                         "parent": 0,
                         "refinement_ratio": 2,
                         "coarse_start": [2, 2, 2],
-                        "coarse_stop": [5, 5, 5],
+                        "coarse_stop": [6, 6, 6],
                     }
                 ],
             },
@@ -250,11 +252,11 @@ class TestInitializationFunctions(unittest.TestCase):
         self.assertEqual(particles.active.shape[3], 0)
 
         fine_patch = static_parameters.fmr_patches[1]
-        self.assertEqual(fine_patch.shape, (6, 6, 6))
+        self.assertEqual(fine_patch.shape, (8, 8, 8))
         self.assertEqual(fine_patch.spacing, (0.5, 0.5, 0.5))
         self.assertEqual(
             (fine_patch.lower[0], fine_patch.upper[0]),
-            (-2.0, 1.0),
+            (-2.0, 2.0),
         )
 
         E, B, J, rho, phi, external_fields, pml_state, overflow = fields
@@ -263,7 +265,7 @@ class TestInitializationFunctions(unittest.TestCase):
             self.assertTrue(all(len(level) == 3 for level in field_levels))
 
         self.assertEqual(E[0][0].shape, (1, 1, 1, 12, 12, 12))
-        self.assertEqual(E[1][0].shape, (1, 1, 1, 10, 10, 10))
+        self.assertEqual(E[1][0].shape, (1, 1, 1, 12, 12, 12))
         self.assertEqual(B[1][0].shape, E[1][0].shape)
         self.assertEqual(J[1][0].shape, E[1][0].shape)
         self.assertTrue(all(jnp.allclose(component, 0.0) for component in J[1]))
@@ -275,7 +277,9 @@ class TestInitializationFunctions(unittest.TestCase):
         self.assertTrue(all(jnp.allclose(component, 0.0) for level in external_B for component in level))
         self.assertEqual(rho.ndim, 6)
         self.assertEqual(phi.ndim, 6)
-        self.assertIsNone(pml_state)
+        self.assertIsInstance(pml_state, FMRState)
+        self.assertEqual(pml_state.patch_pair.E_fine[0].shape, (1, 1, 1, 20, 20, 20))
+        self.assertEqual(pml_state.patch_pair.E_coarse[0].shape, (1, 1, 1, 12, 12, 12))
         self.assertFalse(bool(overflow))
 
         field_map = plotting_parameters["field_map"]
@@ -292,12 +296,12 @@ class TestInitializationFunctions(unittest.TestCase):
             _, _, _, static_parameters, dynamic_parameters, *_ = initialize_simulation(config)
 
         self.assertNotIn("fmr_interpolation_order", static_parameters._fields)
-        interface = dynamic_parameters.fmr.interfaces[0]
+        runtime = dynamic_parameters.fmr.patches[1]
         for maps in (
-            interface.e_coarse_to_fine_maps,
-            interface.b_coarse_to_fine_maps,
-            interface.e_fine_to_coarse_maps,
-            interface.b_fine_to_coarse_maps,
+            runtime.coarse_to_fine_e_maps,
+            runtime.coarse_to_fine_b_maps,
+            runtime.coarse_to_aux_e_maps,
+            runtime.coarse_to_aux_b_maps,
         ):
             for interpolation_map in maps:
                 self.assertEqual(interpolation_map.source_indices.shape[1], 64)
@@ -306,18 +310,11 @@ class TestInitializationFunctions(unittest.TestCase):
     def test_initialize_simulation_uses_finest_fmr_spacing_for_automatic_dt(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
-            config["fmr"]["patches"].append({
-                "parent": 1,
-                "refinement_ratio": 2,
-                "coarse_start": [1, 1, 1],
-                "coarse_stop": [4, 4, 4],
-            })
-
             result = initialize_simulation(config)
 
         dynamic_parameters = result[4]
         self.assertAlmostEqual(float(dynamic_parameters.dx), 1.0)
-        self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 12.0)
+        self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 6.0)
 
     def test_initialize_simulation_preserves_explicit_dt_with_fmr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -352,6 +349,26 @@ class TestInitializationFunctions(unittest.TestCase):
             with self.assertRaisesRegex(NotImplementedError, "subcycling"):
                 initialize_simulation(config)
 
+            for field_key, message in (("field1", "fields"), ("previous_field1", "Previous-field")):
+                with self.subTest(field_key=field_key):
+                    config = self._fmr_config(tmpdir)
+                    config[field_key] = {"name": "unsupported"}
+                    with self.assertRaisesRegex(NotImplementedError, message):
+                        initialize_simulation(config)
+
+    def test_initialize_simulation_builds_root_pml_with_fmr(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = self._fmr_config(tmpdir)
+            config["pml"] = [{"wall": "+x", "thickness": 2}]
+
+            result = initialize_simulation(config)
+
+        static_parameters = result[3]
+        fmr_state = result[2][6]
+        self.assertTrue(static_parameters.pml_active)
+        self.assertIsNotNone(fmr_state.root_pml)
+        self.assertTrue(jnp.any(fmr_state.root_pml[2][0] != 0.0))
+
     def test_initialize_simulation_allows_runtime_fmr_openpmd_fields(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
@@ -372,6 +389,21 @@ class TestInitializationFunctions(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "refinement_ratio = 2"):
                 initialize_simulation(config)
 
+            config = self._fmr_config(tmpdir)
+            config["fmr"]["patches"].append(dict(config["fmr"]["patches"][0]))
+            with self.assertRaisesRegex(ValueError, "exactly one"):
+                initialize_simulation(config)
+
+            config = self._fmr_config(tmpdir)
+            config["fmr"]["pml_cells"] = [2, 1, 2]
+            with self.assertRaisesRegex(ValueError, "at least two"):
+                initialize_simulation(config)
+
+            config = self._fmr_config(tmpdir)
+            config["fmr"]["pml_target_reflection"] = 1.0
+            with self.assertRaisesRegex(ValueError, "less than one"):
+                initialize_simulation(config)
+
             for enabled in (1, "false"):
                 with self.subTest(enabled=enabled):
                     config = self._fmr_config(tmpdir)
@@ -381,19 +413,19 @@ class TestInitializationFunctions(unittest.TestCase):
 
             config = self._fmr_config(tmpdir)
             config["fmr"]["patches"][0]["coarse_start"] = [0, 2, 2]
-            with self.assertRaisesRegex(ValueError, "strictly interior"):
+            with self.assertRaisesRegex(ValueError, "PML extent"):
                 initialize_simulation(config)
 
             for parent in (0.5, -0.5, "0", True):
                 with self.subTest(parent=parent):
                     config = self._fmr_config(tmpdir)
                     config["fmr"]["patches"][0]["parent"] = parent
-                    with self.assertRaisesRegex(ValueError, "integer patch index"):
+                    with self.assertRaisesRegex(ValueError, "parent = 0"):
                         initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
             config["fmr"]["patches"][0]["tile_shape"] = [4, 4, 4]
-            with self.assertRaisesRegex(ValueError, "divide the patch shape"):
+            with self.assertRaisesRegex(NotImplementedError, "Unsupported FMR patch option"):
                 initialize_simulation(config)
 
     def test_initialize_static_metric_loads_previous_fields_from_npy(self):

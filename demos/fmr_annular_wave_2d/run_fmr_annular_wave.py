@@ -22,28 +22,22 @@ from PyPIC3D.initialization import initialize_simulation
 from PyPIC3D.solvers.yee.fmr import (
     B_FIELD_LOCATIONS,
     E_FIELD_LOCATIONS,
-    synchronize_b_levels,
-    synchronize_e_levels,
+    initialize_fmr_fields_from_root,
 )
-from PyPIC3D.solvers.yee.fmr.grids import component_coordinate_axes
+from PyPIC3D.solvers.yee.fmr.grids import component_tiled_coordinates
 
 
 CONFIG_PATH = DEMO_DIR / "fmr_annular_wave_2d.toml"
 
-PULSE_RADIUS = 0.62
-PULSE_WIDTH = 0.08
+PULSE_RADIUS = 0.68
+PULSE_WIDTH = 0.06
 PULSE_WAVELENGTH = 0.16
 
 
 def component_coordinates(grids, locations):
     """Return broadcastable coordinates for one live Yee component grid."""
 
-    x_axis, y_axis, z_axis = component_coordinate_axes(grids, locations)
-    return (
-        x_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis, jnp.newaxis],
-        y_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :, jnp.newaxis],
-        z_axis[jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, jnp.newaxis, :],
-    )
+    return component_tiled_coordinates(grids, locations)
 
 
 def annular_electric_field(x, y, z):
@@ -89,45 +83,40 @@ def annular_wave_fields(grids, wave_speed, templates):
 
 
 def initialize_annular_wave(fields, static_parameters, dynamic_parameters):
-    """Populate and synchronize both FMR levels at t=0."""
+    """Seed the root pulse, then construct the fine/coarse correction pair."""
 
-    E_levels, B_levels = fields[:2]
+    E_root = fields[0][0]
+    B_root = fields[1][0]
+    J_root = fields[2][0]
     g = int(static_parameters.guard_cells)
     active = slice(g, -g)
+    exact_E, exact_B = annular_wave_fields(
+        dynamic_parameters.grids,
+        dynamic_parameters.C,
+        (E_root, B_root),
+    )
 
-    initialized_E = []
-    initialized_B = []
-    for E_level, B_level, level_data in zip(
-        E_levels,
-        B_levels,
-        dynamic_parameters.fmr.levels,
-    ):
-        exact_E, exact_B = annular_wave_fields(
-            level_data.grids,
-            dynamic_parameters.C,
-            (E_level, B_level),
+    E_root = tuple(
+        component.at[:, :, :, active, active, active].set(
+            exact[:, :, :, active, active, active]
         )
-
-        initialized_E.append(tuple(
-            component.at[:, :, :, active, active, active].set(
-                exact[:, :, :, active, active, active]
-            )
-            for component, exact in zip(E_level, exact_E)
-        ))
-        initialized_B.append(tuple(
-            component.at[:, :, :, active, active, active].set(
-                exact[:, :, :, active, active, active] * active_mask
-            )
-            for component, exact, active_mask in zip(
-                B_level,
-                exact_B,
-                level_data.b_active_masks,
-            )
-        ))
-
-    E_levels = synchronize_e_levels(tuple(initialized_E), dynamic_parameters)
-    B_levels = synchronize_b_levels(tuple(initialized_B), dynamic_parameters)
-    return (E_levels, B_levels, *fields[2:])
+        for component, exact in zip(E_root, exact_E)
+    )
+    B_root = tuple(
+        component.at[:, :, :, active, active, active].set(
+            exact[:, :, :, active, active, active]
+        )
+        for component, exact in zip(B_root, exact_B)
+    )
+    E, B, J, fmr_state = initialize_fmr_fields_from_root(
+        E_root,
+        B_root,
+        J_root,
+        static_parameters,
+        dynamic_parameters,
+    )
+    fmr_state = fmr_state._replace(root_pml=fields[6].root_pml)
+    return (E, B, J, *fields[3:6], fmr_state, fields[7])
 
 
 def run_demo(output_dir=None, number_of_steps=None):
@@ -175,10 +164,10 @@ def run_demo(output_dir=None, number_of_steps=None):
 
     loop_error = None
     try:
-        E_levels, B_levels, J_levels = fields[:3]
+        E_patches, B_patches, J_patches = fields[:3]
         enqueue_fmr_openpmd_field_output(
             field_writer,
-            {"E": E_levels, "B": B_levels, "J": J_levels},
+            {"E": E_patches, "B": B_patches, "J": J_patches},
             dynamic_parameters,
             0,
             0,
@@ -195,10 +184,10 @@ def run_demo(output_dir=None, number_of_steps=None):
             particles, fields = advance_output_interval_jit((particles, fields))
             timestep = output_index * plotting_interval
 
-            E_levels, B_levels, J_levels = fields[:3]
+            E_patches, B_patches, J_patches = fields[:3]
             enqueue_fmr_openpmd_field_output(
                 field_writer,
-                {"E": E_levels, "B": B_levels, "J": J_levels},
+                {"E": E_patches, "B": B_patches, "J": J_patches},
                 dynamic_parameters,
                 output_index,
                 timestep,
@@ -211,7 +200,14 @@ def run_demo(output_dir=None, number_of_steps=None):
     finally:
         field_writer.close(raise_errors=loop_error is None)
 
-    print(f"\nVisIt collection: {output_dir / 'fields.visit'}")
+    print(f"\nOverlapping VisIt diagnostic: {output_dir / 'fields.visit'}")
+    if output_dir.resolve() == (DEMO_DIR / "data").resolve():
+        print(f"Owning ParaView composite: {DEMO_DIR / 'simulation.fmr.json'}")
+    else:
+        print(
+            "Generate the owning ParaView composite with: "
+            f"openpmd-fmr generate {output_dir} --plane z=0"
+        )
     return static_parameters, dynamic_parameters, fields
 
 

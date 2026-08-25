@@ -20,18 +20,13 @@ def _fmr_patches():
     config = {
         "fmr": {
             "enabled": True,
+            "pml_cells": [2, 2, 2],
             "patches": [
                 {
                     "parent": 0,
                     "refinement_ratio": 2,
-                    "coarse_start": [1, 1, 1],
-                    "coarse_stop": [4, 4, 4],
-                },
-                {
-                    "parent": 0,
-                    "refinement_ratio": 2,
-                    "coarse_start": [5, 5, 5],
-                    "coarse_stop": [8, 8, 8],
+                    "coarse_start": [2, 2, 2],
+                    "coarse_stop": [7, 7, 7],
                 },
             ],
         }
@@ -232,15 +227,13 @@ class FMROpenPMDTests(unittest.TestCase):
             manifest_path = os.path.join(output_dir, "fields.visit")
             with open(manifest_path) as input_file:
                 expected = (
-                    "!NBLOCKS 3\n"
+                    "!NBLOCKS 2\n"
                     "!TIME 0.0\n"
                     "fields_level_00_patch_000_00000000.opmd\n"
                     "fields_level_01_patch_001_00000000.opmd\n"
-                    "fields_level_01_patch_002_00000000.opmd\n"
                     "!TIME 0.1\n"
                     "fields_level_00_patch_000_00000001.opmd\n"
                     "fields_level_01_patch_001_00000001.opmd\n"
-                    "fields_level_01_patch_002_00000001.opmd\n"
                 )
                 self.assertEqual(input_file.read(), expected)
 
@@ -253,11 +246,10 @@ class FMROpenPMDTests(unittest.TestCase):
             with open(manifest_path) as input_file:
                 self.assertEqual(input_file.read(), expected)
 
-    def test_fmr_writer_assembles_multiple_tiled_chunks_per_patch(self):
-        root, *children = _fmr_patches()
+    def test_fmr_writer_assembles_tiled_root_and_single_tile_auxiliary(self):
+        root, child = _fmr_patches()
         root = root._replace(tile_shape=(3, 9, 9))
-        children = tuple(child._replace(tile_shape=(3, 6, 6)) for child in children)
-        levels = (root, *children)
+        levels = (root, child)
         patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
         field_map = _field_map(levels)
 
@@ -309,7 +301,7 @@ class FMROpenPMDTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as output_dir:
             with open(os.path.join(output_dir, "fields.visit"), "w") as output_file:
-                output_file.write("!NBLOCKS 2\n")
+                output_file.write("!NBLOCKS 3\n")
 
             with self.assertRaisesRegex(ValueError, "topology"):
                 fmr_openpmd.update_fmr_visit_manifest(

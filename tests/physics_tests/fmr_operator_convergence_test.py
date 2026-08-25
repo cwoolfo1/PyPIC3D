@@ -1,336 +1,253 @@
+"""Spatial convergence gates for both Yee curls and every FMR transfer."""
+
 import math
+import tempfile
 import unittest
+from types import SimpleNamespace
 
 import jax
 import jax.numpy as jnp
 
-from PyPIC3D.solvers.yee.fmr import (
-    B_FIELD_LOCATIONS,
-    E_FIELD_LOCATIONS,
+from PyPIC3D.boundary_conditions import ghost_cells
+from PyPIC3D.boundary_conditions.ghost_cells import make_field_mesh
+from PyPIC3D.boundary_conditions.grid_and_stencil import BC_PERIODIC
+from PyPIC3D.initialization import initialize_fields, initialize_simulation
+from PyPIC3D.solvers.yee.first_order_yee import (
+    yee_curl_b_to_e,
+    yee_curl_e_to_b,
 )
-from PyPIC3D.solvers.yee.fmr.curls import fmr_curl_b_to_e, fmr_curl_e_to_b
-from PyPIC3D.solvers.yee.fmr.time_loop import update_B_fmr, update_E_fmr
-from PyPIC3D.solvers.yee.fmr.transfers import (
-    interpolate_coarse_to_fine,
-    interpolate_fine_to_coarse,
-)
-from tests.fmr_support import (
-    REGIONS,
-    _active_vector,
-    _build_fmr_case,
-    _build_vector_region_masks,
-    _composite_quadrature_weights,
-    _component_coordinates,
-    _periodic_fields,
-)
+from PyPIC3D.solvers.yee.fmr import B_FIELD_LOCATIONS, E_FIELD_LOCATIONS
+from PyPIC3D.solvers.yee.fmr.grids import component_tiled_coordinates
+from PyPIC3D.solvers.yee.fmr.transfers import interpolate_fields
+from PyPIC3D.utilities.grids import build_tiled_yee_grids, build_yee_grid
+from tests.kernel_fixtures import kernel_parameters_from_values
 
 
 jax.config.update("jax_enable_x64", True)
 
 
-RESOLUTIONS = (12, 24, 48)
-WAVE_NUMBER = 2.0 * jnp.pi
+def _active_slice(guard_cells):
+    g = int(guard_cells)
+    return (
+        slice(None),
+        slice(None),
+        slice(None),
+        slice(g, -g),
+        slice(g, -g),
+        slice(g, -g),
+    )
 
 
-def _manufactured_e(grids):
-    values = []
-    for component, locations in enumerate(E_FIELD_LOCATIONS):
-        x, y, z = _component_coordinates(grids, locations)
-        if component == 0:
-            value = 0.7*jnp.sin(WAVE_NUMBER*x) + 0.2*jnp.cos(WAVE_NUMBER*y) + 0.3*jnp.sin(WAVE_NUMBER*z)
-        elif component == 1:
-            value = -0.4*jnp.cos(WAVE_NUMBER*x) + 0.6*jnp.sin(WAVE_NUMBER*y) + 0.5*jnp.cos(WAVE_NUMBER*z)
-        else:
-            value = 0.8*jnp.sin(WAVE_NUMBER*x) - 0.3*jnp.cos(WAVE_NUMBER*y) + 0.9*jnp.sin(WAVE_NUMBER*z)
-        values.append(value + 0.0*(x + y + z))
-    return tuple(values)
+def _norm(*differences):
+    return math.sqrt(sum(float(jnp.mean(difference**2)) for difference in differences))
 
 
-def _exact_curl_e(grids):
-    values = []
-    for component, locations in enumerate(B_FIELD_LOCATIONS):
-        x, y, z = _component_coordinates(grids, locations)
-        if component == 0:
-            value = 0.3*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*y) + 0.5*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*z)
-        elif component == 1:
-            value = 0.3*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*z) - 0.8*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*x)
-        else:
-            value = 0.4*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*x) + 0.2*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*y)
-        values.append(value + 0.0*(x + y + z))
-    return tuple(values)
+def _orders(errors):
+    return tuple(
+        math.log(errors[index] / errors[index + 1], 2.0)
+        for index in range(len(errors) - 1)
+    )
 
 
-def _manufactured_b(grids):
-    values = []
-    for component, locations in enumerate(B_FIELD_LOCATIONS):
-        x, y, z = _component_coordinates(grids, locations)
-        if component == 0:
-            value = 0.3*jnp.cos(WAVE_NUMBER*x) + 0.4*jnp.sin(WAVE_NUMBER*y) - 0.2*jnp.cos(WAVE_NUMBER*z)
-        elif component == 1:
-            value = 0.8*jnp.sin(WAVE_NUMBER*x) - 0.6*jnp.cos(WAVE_NUMBER*y) + 0.7*jnp.sin(WAVE_NUMBER*z)
-        else:
-            value = -0.5*jnp.cos(WAVE_NUMBER*x) + 0.9*jnp.sin(WAVE_NUMBER*y) + 0.2*jnp.cos(WAVE_NUMBER*z)
-        values.append(value + 0.0*(x + y + z))
-    return tuple(values)
+def _curl_errors(resolution):
+    width = 2.0 * math.pi
+    values = {
+        "Nx": resolution,
+        "Ny": 1,
+        "Nz": 1,
+        "x_wind": width,
+        "y_wind": 1.0,
+        "z_wind": 1.0,
+        "dx": width / resolution,
+        "dy": 1.0,
+        "dz": 1.0,
+        "dt": 0.1 * width / resolution,
+        "tile_shape": (resolution, 1, 1),
+        "guard_cells": 2,
+        "boundary_conditions": {
+            "x": BC_PERIODIC,
+            "y": BC_PERIODIC,
+            "z": BC_PERIODIC,
+        },
+        "field_boundary_conditions": (BC_PERIODIC, BC_PERIODIC, BC_PERIODIC),
+        "grids": {},
+    }
+    center, vertex = build_yee_grid(SimpleNamespace(**values))
+    values["grids"] = {"center": center, "vertex": vertex}
+    values["field_mesh"] = make_field_mesh((1, 1, 1))
+    static, dynamic = kernel_parameters_from_values(values, {"alpha": 1.0})
+    tiled_center, tiled_vertex = build_tiled_yee_grids(static, dynamic)
+    values["grids"]["tiled_center_grid"] = tiled_center
+    values["grids"]["tiled_vertex_grid"] = tiled_vertex
+    static, dynamic = kernel_parameters_from_values(values, {"alpha": 1.0})
+    E, B, _J, _phi, _rho = initialize_fields(static, dynamic)
+
+    g = int(static.guard_cells)
+    active = _active_slice(g)
+    x_center = dynamic.grids.tiled_center_grid[0][:, :, :, g:-g]
+    x_vertex = dynamic.grids.tiled_vertex_grid[0][:, :, :, g:-g]
+    center_wave = jnp.sin(x_center)[:, :, :, :, None, None]
+    vertex_wave = jnp.sin(x_vertex)[:, :, :, :, None, None]
+    E = (E[0], E[1].at[active].set(center_wave), E[2])
+    B = (B[0], B[1], B[2].at[active].set(vertex_wave))
+    E = ghost_cells.update_tiled_vector_ghost_cells(E, static, g)
+    B = ghost_cells.update_tiled_vector_ghost_cells(B, static, g)
+
+    curl_E = yee_curl_e_to_b(E, static, dynamic)
+    curl_B = yee_curl_b_to_e(B, E, static, dynamic)
+    exact_E_to_B_z = jnp.cos(x_vertex)[:, :, :, :, None, None]
+    exact_B_to_E_y = -jnp.cos(x_center)[:, :, :, :, None, None]
+    return {
+        "E_to_B": float(jnp.sqrt(jnp.mean((curl_E[2] - exact_E_to_B_z) ** 2))),
+        "B_to_E": float(jnp.sqrt(jnp.mean((curl_B[1] - exact_B_to_E_y) ** 2))),
+    }
 
 
-def _exact_curl_b(grids):
-    values = []
-    for component, locations in enumerate(E_FIELD_LOCATIONS):
-        x, y, z = _component_coordinates(grids, locations)
-        if component == 0:
-            value = 0.9*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*y) - 0.7*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*z)
-        elif component == 1:
-            value = 0.2*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*z) - 0.5*WAVE_NUMBER*jnp.sin(WAVE_NUMBER*x)
-        else:
-            value = 0.8*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*x) - 0.4*WAVE_NUMBER*jnp.cos(WAVE_NUMBER*y)
-        values.append(value + 0.0*(x + y + z))
-    return tuple(values)
+def _transfer_configuration(output_dir, resolution, active_axis):
+    shape = [12, 12, 12]
+    shape[active_axis] = resolution
+    upper = [1.2, 1.2, 1.2]
+    upper[active_axis] = 1.0
+    pml_cells = [4, 4, 4]
+    pml_cells[active_axis] = resolution // 8
+    coarse_start = [4, 4, 4]
+    coarse_stop = [8, 8, 8]
+    coarse_start[active_axis] = resolution // 4
+    coarse_stop[active_axis] = 3 * resolution // 4
+    return {
+        "simulation_parameters": {
+            "name": "FMR transfer convergence",
+            "output_dir": output_dir,
+            "solver": "electrodynamic_yee",
+            "Nx": shape[0],
+            "Ny": shape[1],
+            "Nz": shape[2],
+            "x_min": 0.0,
+            "x_max": upper[0],
+            "y_min": 0.0,
+            "y_max": upper[1],
+            "z_min": 0.0,
+            "z_max": upper[2],
+            "Nt": 1,
+            "dt": 1.0e-3,
+            "C": 1.0,
+            "eps": 1.0,
+            "mu": 1.0,
+            "guard_cells": 2,
+            "particle_tile_nx": shape[0],
+            "particle_tile_ny": shape[1],
+            "particle_tile_nz": shape[2],
+            "filter_j": "none",
+        },
+        "fmr": {
+            "enabled": True,
+            "pml_cells": pml_cells,
+            "patches": [{
+                "parent": 0,
+                "refinement_ratio": 2,
+                "coarse_start": coarse_start,
+                "coarse_stop": coarse_stop,
+            }],
+        },
+    }
 
 
-def _region_norms(numerical, exact, masks, guard_cells, numerical_is_active=False):
-    if not numerical_is_active:
-        numerical = tuple(_active_vector(level, guard_cells) for level in numerical)
-    exact = tuple(_active_vector(level, guard_cells) for level in exact)
+def _transfer_errors(resolution, active_axis):
+    with tempfile.TemporaryDirectory() as output_dir:
+        _evolve, _particles, _fields, static, dynamic, *_rest = initialize_simulation(
+            _transfer_configuration(output_dir, resolution, active_axis)
+        )
+
+    runtime = dynamic.fmr.patches[1]
+    g = int(static.guard_cells)
     errors = {}
+    for label, locations, fine_maps, aux_maps in (
+        (
+            "E",
+            E_FIELD_LOCATIONS,
+            runtime.coarse_to_fine_e_maps,
+            runtime.coarse_to_aux_e_maps,
+        ),
+        (
+            "B",
+            B_FIELD_LOCATIONS,
+            runtime.coarse_to_fine_b_maps,
+            runtime.coarse_to_aux_b_maps,
+        ),
+    ):
+        coarse = []
+        fine_exact = []
+        aux_exact = []
+        for location in locations:
+            x, y, z = component_tiled_coordinates(runtime.coarse_grids, location)
+            coordinates = (x, y, z)
+            coarse.append(
+                jnp.sin(2.0 * jnp.pi * coordinates[active_axis])
+                + 0.0 * x + 0.0 * y + 0.0 * z
+            )
+            x, y, z = component_tiled_coordinates(runtime.fine_grids, location)
+            coordinates = (x, y, z)
+            fine_exact.append(
+                jnp.sin(2.0 * jnp.pi * coordinates[active_axis])
+                + 0.0 * x + 0.0 * y + 0.0 * z
+            )
+            x, y, z = component_tiled_coordinates(runtime.grids, location)
+            coordinates = (x, y, z)
+            aux_exact.append(
+                jnp.sin(2.0 * jnp.pi * coordinates[active_axis])
+                + 0.0 * x + 0.0 * y + 0.0 * z
+            )
 
-    for region in REGIONS:
-        squared_error = 0.0
-        count = 0.0
-        maximum_error = 0.0
-        for numerical_level, exact_level, level_masks in zip(
-            numerical,
-            exact,
-            masks[region],
-        ):
-            for numerical_component, exact_component, mask in zip(
-                numerical_level,
-                exact_level,
-                level_masks,
-            ):
-                difference = numerical_component - exact_component
-                squared_error += float(jnp.sum(jnp.where(mask, difference**2, 0.0)))
-                count += float(jnp.sum(mask))
-                maximum_error = max(
-                    maximum_error,
-                    float(jnp.max(jnp.where(mask, jnp.abs(difference), 0.0))),
-                )
-        errors[region] = (math.sqrt(squared_error / count), maximum_error)
+        fine = interpolate_fields(
+            tuple(coarse),
+            tuple(jnp.zeros_like(value) for value in fine_exact),
+            fine_maps,
+        )
+        aux = interpolate_fields(
+            tuple(coarse),
+            tuple(jnp.zeros_like(value) for value in aux_exact),
+            aux_maps,
+        )
+        active = _active_slice(g)
+        errors[f"coarse_to_fine_{label}"] = _norm(
+            *(actual[active] - exact[active] for actual, exact in zip(fine, fine_exact))
+        )
+        errors[f"coarse_to_aux_{label}"] = _norm(
+            *(actual[active] - exact[active] for actual, exact in zip(aux, aux_exact))
+        )
     return errors
 
 
-def _orders(results, diagnostic, norm_index):
-    return {
-        region: tuple(
-            math.log(
-                results[index][diagnostic][region][norm_index]
-                / results[index + 1][diagnostic][region][norm_index],
-                2.0,
-            )
-            for index in range(len(results) - 1)
-        )
-        for region in REGIONS
-    }
-
-
-def _transfer_norms(actual, exact, transfer_maps):
-    squared_error = 0.0
-    count = 0
-    maximum_error = 0.0
-    for actual_component, exact_component, transfer_map in zip(
-        actual,
-        exact,
-        transfer_maps,
-    ):
-        target = transfer_map.target_indices
-        difference = (
-            actual_component.reshape(-1)[target]
-            - exact_component.reshape(-1)[target]
-        )
-        squared_error += float(jnp.sum(difference**2))
-        count += difference.size
-        maximum_error = max(maximum_error, float(jnp.max(jnp.abs(difference))))
-    return math.sqrt(squared_error / count), maximum_error
-
-
-def _run_transfers(resolution):
-    static, dynamic, _, _ = _build_fmr_case("periodic", resolution)
-    parent_data, fine_data = dynamic.fmr.patches
-    interface = dynamic.fmr.interfaces[0]
-
-    parent_E = _manufactured_e(parent_data.grids)
-    exact_fine_E = _manufactured_e(fine_data.grids)
-    fine_E = tuple(jnp.zeros_like(component) for component in exact_fine_E)
-    supplied_fine_E = interpolate_coarse_to_fine(
-        parent_E,
-        fine_E,
-        interface.e_coarse_to_fine_maps,
-    )
-
-    parent_B = _manufactured_b(parent_data.grids)
-    exact_fine_B = _manufactured_b(fine_data.grids)
-    fine_B = tuple(jnp.zeros_like(component) for component in exact_fine_B)
-    supplied_fine_B = interpolate_coarse_to_fine(
-        parent_B,
-        fine_B,
-        interface.b_coarse_to_fine_maps,
-    )
-
-    fine_E = _manufactured_e(fine_data.grids)
-    exact_parent_E = _manufactured_e(parent_data.grids)
-    parent_E = tuple(jnp.zeros_like(component) for component in exact_parent_E)
-    supplied_parent_E = interpolate_fine_to_coarse(
-        fine_E,
-        parent_E,
-        interface.e_fine_to_coarse_maps,
-    )
-
-    fine_B = _manufactured_b(fine_data.grids)
-    exact_parent_B = _manufactured_b(parent_data.grids)
-    parent_B = tuple(jnp.zeros_like(component) for component in exact_parent_B)
-    supplied_parent_B = interpolate_fine_to_coarse(
-        fine_B,
-        parent_B,
-        interface.b_fine_to_coarse_maps,
-    )
-    return {
-        "E_prolongation": _transfer_norms(
-            supplied_fine_E,
-            exact_fine_E,
-            interface.e_coarse_to_fine_maps,
-        ),
-        "B_prolongation": _transfer_norms(
-            supplied_fine_B,
-            exact_fine_B,
-            interface.b_coarse_to_fine_maps,
-        ),
-        "E_restriction": _transfer_norms(
-            supplied_parent_E,
-            exact_parent_E,
-            interface.e_fine_to_coarse_maps,
-        ),
-        "B_restriction": _transfer_norms(
-            supplied_parent_B,
-            exact_parent_B,
-            interface.b_fine_to_coarse_maps,
-        ),
-    }
-
-
-def _run_curls(resolution):
-    static, dynamic, _, _ = _build_fmr_case("periodic", resolution)
-    E = tuple(_manufactured_e(data.grids) for data in dynamic.fmr.patches)
-    B = tuple(_manufactured_b(data.grids) for data in dynamic.fmr.patches)
-    exact_curl_E = tuple(_exact_curl_e(data.grids) for data in dynamic.fmr.patches)
-    exact_curl_B = tuple(_exact_curl_b(data.grids) for data in dynamic.fmr.patches)
-    E_weights, B_weights = _composite_quadrature_weights(static, dynamic)
-    E_masks = _build_vector_region_masks(E_FIELD_LOCATIONS, static, dynamic, True, E_weights)
-    B_masks = _build_vector_region_masks(B_FIELD_LOCATIONS, static, dynamic, True, B_weights)
-
-    curl_E = fmr_curl_e_to_b(E, static, dynamic)
-    curl_B = fmr_curl_b_to_e(B, static, dynamic)
-    return {
-        "curl_E": _region_norms(
-            curl_E,
-            exact_curl_E,
-            B_masks,
-            static.guard_cells,
-            numerical_is_active=True,
-        ),
-        "curl_B": _region_norms(
-            curl_B,
-            exact_curl_B,
-            E_masks,
-            static.guard_cells,
-            numerical_is_active=True,
-        ),
-    }
-
-
-def _run_stages(resolution):
-    static, dynamic, _, _ = _build_fmr_case("periodic", resolution)
-    dt = 0.1 / resolution
-    dynamic = dynamic._replace(dt=jnp.asarray(dt))
-    initial = tuple(
-        _periodic_fields(data.grids, 0.0, dynamic.C)
-        for data in dynamic.fmr.patches
-    )
-    E0 = tuple(fields[0] for fields in initial)
-    B0 = tuple(fields[1] for fields in initial)
-    J = tuple(tuple(jnp.zeros_like(component) for component in level) for level in E0)
-    E_weights, B_weights = _composite_quadrature_weights(static, dynamic)
-    E_masks = _build_vector_region_masks(E_FIELD_LOCATIONS, static, dynamic, True, E_weights)
-    B_masks = _build_vector_region_masks(B_FIELD_LOCATIONS, static, dynamic, True, B_weights)
-
-    B_half = update_B_fmr(E0, B0, static, dynamic)
-    exact_B_half = tuple(
-        _periodic_fields(data.grids, dt/2.0, dynamic.C)[1]
-        for data in dynamic.fmr.patches
-    )
-    E_full = update_E_fmr(E0, B_half, J, static, dynamic)
-    exact_E_full = tuple(
-        _periodic_fields(data.grids, dt, dynamic.C)[0]
-        for data in dynamic.fmr.patches
-    )
-    B_full = update_B_fmr(E_full, B_half, static, dynamic)
-    exact_B_full = tuple(
-        _periodic_fields(data.grids, dt, dynamic.C)[1]
-        for data in dynamic.fmr.patches
-    )
-
-    return {
-        "B_half": _region_norms(B_half, exact_B_half, B_masks, static.guard_cells),
-        "E_full": _region_norms(E_full, exact_E_full, E_masks, static.guard_cells),
-        "B_full": _region_norms(B_full, exact_B_full, B_masks, static.guard_cells),
-    }
-
-
 class TestFMROperatorConvergence(unittest.TestCase):
-    def test_interface_transfers_have_sufficient_point_value_order(self):
-        results = [_run_transfers(resolution) for resolution in RESOLUTIONS]
-        for diagnostic in (
-            "E_prolongation",
-            "B_prolongation",
-            "E_restriction",
-            "B_restriction",
-        ):
-            for norm_index, norm_name in enumerate(("L2", "Linf")):
-                errors = [result[diagnostic][norm_index] for result in results]
-                orders = tuple(
-                    math.log(errors[index] / errors[index + 1], 2.0)
-                    for index in range(len(errors) - 1)
-                )
+
+    def test_both_yee_curls_are_second_order(self):
+        results = [_curl_errors(resolution) for resolution in (32, 64, 128)]
+        for diagnostic in ("E_to_B", "B_to_E"):
+            errors = [result[diagnostic] for result in results]
+            observed_orders = _orders(errors)
+            self.assertGreater(
+                min(observed_orders),
+                1.9,
+                msg=f"{diagnostic}: errors={errors}, orders={observed_orders}",
+            )
+
+    def test_all_staggered_interpolation_paths_are_fourth_order(self):
+        for active_axis, axis_name in enumerate("xyz"):
+            results = [
+                _transfer_errors(resolution, active_axis)
+                for resolution in (16, 32, 64)
+            ]
+            for diagnostic in results[0]:
+                errors = [result[diagnostic] for result in results]
+                observed_orders = _orders(errors)
                 self.assertGreater(
-                    orders[-1],
-                    3.5,
-                    msg=f"{diagnostic} {norm_name}: errors={errors}, orders={orders}",
+                    min(observed_orders),
+                    3.8,
+                    msg=(
+                        f"axis={axis_name} {diagnostic}: "
+                        f"errors={errors}, orders={observed_orders}"
+                    ),
                 )
-
-    def test_both_explicit_curls_are_second_order_in_every_region(self):
-        results = [_run_curls(resolution) for resolution in RESOLUTIONS]
-        lines = []
-        for diagnostic in ("curl_E", "curl_B"):
-            l2_orders = _orders(results, diagnostic, 0)
-            linf_orders = _orders(results, diagnostic, 1)
-            for region in REGIONS:
-                lines.append(
-                    f"{diagnostic} {region}: L2={l2_orders[region]}, "
-                    f"Linf={linf_orders[region]}"
-                )
-                self.assertGreater(l2_orders[region][-1], 1.8, msg="\n".join(lines))
-
-    def test_b_e_b_stages_are_second_order_consistent_in_every_region(self):
-        results = [_run_stages(resolution) for resolution in RESOLUTIONS]
-        lines = []
-        for diagnostic in ("B_half", "E_full", "B_full"):
-            l2_orders = _orders(results, diagnostic, 0)
-            linf_orders = _orders(results, diagnostic, 1)
-            for region in REGIONS:
-                lines.append(
-                    f"{diagnostic} {region}: L2={l2_orders[region]}, "
-                    f"Linf={linf_orders[region]}"
-                )
-                self.assertGreater(l2_orders[region][-1], 1.8, msg="\n".join(lines))
 
 
 if __name__ == "__main__":

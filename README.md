@@ -22,8 +22,8 @@ PyPIC3D --config path/to/config.toml
 - Exchanges field halos and moving particles across a JAX device mesh.
 - Writes energy and momentum traces plus optional asynchronous openPMD field
   and particle output.
-- Supports a field-only, two-level fixed-mesh-refinement mode with one interior
-  fine patch on a single logical tile. See [FMR.md](FMR.md) for its exact scope.
+- Supports one field-only, ratio-2 WarpX-style fine/coarse correction pair
+  terminated by ADE PMLs. See [FMR.md](FMR.md) for its exact scope.
 
 ## Installation
 
@@ -124,10 +124,9 @@ python -m sphinx -b html -W --keep-going docs docs/_build/html
 - [ ] Harris Current Sheet Demonstration.
 - [X] Orszag-Tang Vortex Demonstration.
 - [ ] Refactoring deposition to use single stencil call for deposition and interpolation.
-- [X] Single-tile, two-level, field-only fixed mesh refinement.
-- [ ] Resolve the strict periodic FMR fine-region convergence gate.
-- [ ] Extend FMR evolution to multitile fields and multiple fine patches.
-- [ ] Add FMR particles, PML, restart/external fields, and 3+1 curvilinear support.
+- [X] WarpX-style field-only fixed mesh refinement with patch PMLs.
+- [ ] Add FMR particles, current/gather buffers, and later-source corrections.
+- [ ] Add siblings, nesting, restart/external fields, and 3+1 curvilinear support.
 
 
 

@@ -1,4 +1,4 @@
-"""Geometry and runtime records for the field-only FMR patch tree."""
+"""Geometry, transfer, and field state for WarpX-style field-only FMR."""
 
 from typing import NamedTuple
 
@@ -11,8 +11,20 @@ E_FIELD_LOCATIONS = (("V", "C", "C"), ("C", "V", "C"), ("C", "C", "V"))
 B_FIELD_LOCATIONS = (("C", "V", "V"), ("V", "C", "V"), ("V", "V", "C"))
 
 
+class FMRSolverPatch(NamedTuple):
+    """One single-tile Maxwell grid, including its in-grid PML cells."""
+
+    shape: tuple
+    spacing: tuple
+    lower: tuple
+    upper: tuple
+    pml_cells: tuple
+    tile_shape: tuple
+    field_mesh: object
+
+
 class FMRPatch(NamedTuple):
-    """Hashable geometry and device layout for one fixed refinement patch."""
+    """The physical refined core and its fine/coarse correction solvers."""
 
     index: int
     depth: int
@@ -26,10 +38,15 @@ class FMRPatch(NamedTuple):
     upper: tuple
     tile_shape: tuple
     field_mesh: object
+    pml_cells: tuple
+    pml_order: float
+    pml_target_reflection: float
+    fine_solver: object
+    coarse_solver: object
 
 
 class FMRTransferMap(NamedTuple):
-    """Fixed transfer stencil for one staggered field component."""
+    """Fixed component-aware transfer into one target grid."""
 
     target_indices: jax.Array
     source_indices: jax.Array
@@ -37,26 +54,38 @@ class FMRTransferMap(NamedTuple):
 
 
 class FMRPatchRuntime(NamedTuple):
-    """Grids and active degrees of freedom for one patch."""
+    """Grids and transfers for the one supported refinement patch."""
 
     grids: GridParameters
-    e_active_masks: tuple
-    b_active_masks: tuple
-
-
-class FMRInterfaceData(NamedTuple):
-    """Bidirectional E/B transfers across one parent-child interface."""
-
-    parent: int
-    child: int
-    e_coarse_to_fine_maps: tuple
-    b_coarse_to_fine_maps: tuple
-    e_fine_to_coarse_maps: tuple
-    b_fine_to_coarse_maps: tuple
+    fine_grids: GridParameters
+    coarse_grids: GridParameters
+    root_to_coarse_e_maps: tuple
+    root_to_coarse_b_maps: tuple
+    coarse_to_fine_e_maps: tuple
+    coarse_to_fine_b_maps: tuple
+    coarse_to_aux_e_maps: tuple
+    coarse_to_aux_b_maps: tuple
 
 
 class FMRHierarchy(NamedTuple):
-    """Runtime data for the ordered patch tree and its interfaces."""
+    """Dynamic runtime data for one root and one refinement patch."""
 
     patches: tuple
-    interfaces: tuple
+
+
+class FMRPatchPairState(NamedTuple):
+    """Independently evolved fine/coarse correction fields and ADE memories."""
+
+    E_fine: tuple
+    B_fine: tuple
+    E_coarse: tuple
+    B_coarse: tuple
+    fine_pml: tuple
+    coarse_pml: tuple
+
+
+class FMRState(NamedTuple):
+    """Field-only FMR evolution state stored in the solver PML-state slot."""
+
+    root_pml: object
+    patch_pair: FMRPatchPairState

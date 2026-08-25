@@ -40,7 +40,7 @@ from PyPIC3D.solvers.electrostatic.time_loop import time_loop_electrostatic
 from PyPIC3D.solvers.gr_static.time_loop import time_loop_static_metric
 from PyPIC3D.solvers.yee.fmr import (
     build_fmr_hierarchy,
-    initialize_fmr_patch_fields,
+    initialize_fmr_fields_from_root,
     load_fmr_patches,
     time_loop_electrodynamic_fmr_fields,
     validate_fmr_configuration,
@@ -562,14 +562,24 @@ def initialize_simulation(toml_file):
     external_B = update_tiled_vector_ghost_cells(external_B, static_parameters, num_guard_cells=guard_cells)
     external_fields = (external_E, external_B)
 
+    fmr_state = None
     if fmr_enabled:
-        E, B, J = initialize_fmr_patch_fields(
+        E, B, J, fmr_state = initialize_fmr_fields_from_root(
             E,
             B,
             J,
             static_parameters,
             dynamic_parameters,
         )
+        if pml_active:
+            _, _, _, _, pml_profiles = pml_config
+            root_pml = initialize_tiled_pml_state(
+                static_parameters,
+                dynamic_parameters,
+                pml_profiles,
+                tile_shape,
+            )
+            fmr_state = fmr_state._replace(root_pml=root_pml)
         external_fields = (
             tuple(tuple(jnp.zeros_like(component) for component in patch) for patch in E),
             tuple(tuple(jnp.zeros_like(component) for component in patch) for patch in B),
@@ -640,8 +650,8 @@ def initialize_simulation(toml_file):
     elif electrostatic:
         fields = (E, B, J, rho, phi, external_fields, None, overflow)
     else:
-        pml_state = None
-        if pml_active:
+        pml_state = fmr_state
+        if pml_active and not fmr_enabled:
             _, _, _, _, pml_profiles = pml_config
             pml_state = initialize_tiled_pml_state(
                 static_parameters,

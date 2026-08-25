@@ -87,7 +87,17 @@ def _copy_array_to_host_shards(arr):
     """
     if hasattr(arr, "addressable_shards"):
         out = []
+        copied_indices = set()
         for shard in arr.addressable_shards:
+            shard_index = tuple(
+                (index.start, index.stop, index.step)
+                if isinstance(index, slice)
+                else int(index)
+                for index in shard.index
+            )
+            if shard_index in copied_indices:
+                continue
+            copied_indices.add(shard_index)
             host = np.array(jax.device_get(shard.data), copy=True, order="C")
             out.append((tuple(shard.index), host))
         return out
@@ -355,8 +365,8 @@ class AsyncFMROpenPMDFieldWriter(_AsyncSnapshotWriter):
         self.dynamic_parameters = dynamic_parameters
         self.patch_geometry = tuple(static_parameters.fmr_patches)
 
-        if len(self.patch_geometry) < 2:
-            raise ValueError("FMR openPMD output requires a root and at least one refinement patch.")
+        if len(self.patch_geometry) != 2:
+            raise ValueError("Field-only FMR openPMD output requires root plus one auxiliary patch.")
 
         self.patches = build_fmr_patch_descriptors(
             self.patch_geometry,

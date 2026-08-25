@@ -3,17 +3,17 @@
 name = "Inward FMR annular electromagnetic wave"
 solver = "electrodynamic_yee"
 
-Nx = 128
-Ny = 128
-Nz = 5
+Nx = 256
+Ny = 256
+Nz = 12
 x_min = -1.0
 x_max = 1.0
 y_min = -1.0
 y_max = 1.0
-z_min = -0.0390625
-z_max = 0.0390625
+z_min = -0.375
+z_max = 0.375
 
-Nt = 432
+Nt = 1100
 cfl = 0.8
 C = 1.0
 eps = 1.0
@@ -25,10 +25,35 @@ z_bc = "periodic"
 guard_cells = 2
 shape_factor = 1
 
-# The first FMR implementation requires one root tile.
-particle_tile_nx = 128
-particle_tile_ny = 128
-particle_tile_nz = 5
+# Absorb the outgoing pulse at the four physical boundaries of the x-y plane.
+[[pml]]
+wall = "-x"
+thickness = 8
+order = 3.0
+target_reflection = 1.0e-8
+
+[[pml]]
+wall = "+x"
+thickness = 8
+order = 3.0
+target_reflection = 1.0e-8
+
+[[pml]]
+wall = "-y"
+thickness = 8
+order = 3.0
+target_reflection = 1.0e-8
+
+[[pml]]
+wall = "+y"
+thickness = 8
+order = 3.0
+target_reflection = 1.0e-8
+
+# The correction pair is single-tile; the root retains ordinary tiling.
+particle_tile_nx = 256
+particle_tile_ny = 256
+particle_tile_nz = 12
 
 [plotting]
 plot_openpmd_fields = true
@@ -37,9 +62,12 @@ openpmd_field_queue_size = 2
 
 [fmr]
 enabled = true
+pml_cells = [8, 8, 4]
+pml_order = 3.0
+pml_target_reflection = 1.0e-8
 
-[[fmr.levels]]
+[[fmr.patches]]
 parent = 0
 refinement_ratio = 2
-coarse_start = [40, 40, 1]
-coarse_stop = [88, 88, 4]
+coarse_start = [80, 80, 4]
+coarse_stop = [176, 176, 8]
