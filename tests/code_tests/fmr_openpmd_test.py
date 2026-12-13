@@ -16,7 +16,7 @@ from PyPIC3D.solvers.yee.fmr import load_fmr_patches
 jax.config.update("jax_enable_x64", True)
 
 
-def _fmr_patches():
+def _fmr_patches(multilevel=False):
     config = {
         "fmr": {
             "enabled": True,
@@ -45,6 +45,13 @@ def _fmr_patches():
         "z_min": 5.0,
         "z_max": 18.5,
     }
+    if multilevel:
+        config["fmr"]["patches"].append({
+            "parent": 1,
+            "refinement_ratio": 2,
+            "coarse_start": [2, 2, 2],
+            "coarse_stop": [8, 8, 8],
+        })
     return load_fmr_patches(config, geometry, root_tile_shape=(9, 9, 9))
 
 
@@ -193,6 +200,38 @@ class FMROpenPMDTests(unittest.TestCase):
             ),
         ):
             np.testing.assert_array_equal(current, original)
+
+    def test_multilevel_writer_emits_three_parent_linked_blocks(self):
+        levels = _fmr_patches(multilevel=True)
+        patches = fmr_openpmd.build_fmr_patch_descriptors(levels, guard_cells=2)
+        field_map = _field_map(levels)
+
+        with tempfile.TemporaryDirectory() as output_dir:
+            self._write_step(output_dir, levels, field_map, step=0, physical_time=0.0)
+
+            self.assertEqual(len(patches), 3)
+            for patch in patches:
+                filename = fmr_openpmd.fmr_iteration_filename(patch, 0)
+                series, iteration = _read_patch(os.path.join(output_dir, filename), step=0)
+                self.assertEqual(
+                    int(iteration.get_attribute("fmrParent")),
+                    patch.patch.parent,
+                )
+                self.assertEqual(
+                    int(iteration.get_attribute("fmrLevel")),
+                    patch.patch.depth,
+                )
+                series.close()
+
+            with open(os.path.join(output_dir, "fields.visit")) as input_file:
+                self.assertEqual(
+                    input_file.read(),
+                    "!NBLOCKS 3\n"
+                    "!TIME 0.0\n"
+                    "fields_level_00_patch_000_00000000.opmd\n"
+                    "fields_level_01_patch_001_00000000.opmd\n"
+                    "fields_level_02_patch_002_00000000.opmd\n",
+                )
 
     def test_viewer_helpers_are_relative_ordered_and_restart_safe(self):
         levels = _fmr_patches()

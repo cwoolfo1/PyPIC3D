@@ -1,4 +1,4 @@
-"""Configuration for one WarpX-style fine/coarse FMR patch pair."""
+"""Configuration for a nested chain of WarpX-style FMR patch pairs."""
 
 from numbers import Integral, Real
 
@@ -41,7 +41,7 @@ def _validate_fmr_options(raw_fmr):
 
 
 def validate_fmr_configuration(config, static_config, plotting_parameters):
-    """Reject combinations outside the one-patch, field-only milestone."""
+    """Reject combinations outside the direct-current particle milestone."""
 
     raw_fmr = config.get("fmr")
     enabled = _fmr_enabled(config)
@@ -52,22 +52,30 @@ def validate_fmr_configuration(config, static_config, plotting_parameters):
 
     if static_config["solver"] != "electrodynamic_yee":
         raise NotImplementedError("FMR currently supports only solver='electrodynamic_yee'.")
+    if static_config["current_calculation"] != "j_from_rhov":
+        raise NotImplementedError(
+            "FMR particles currently require current_calculation='j_from_rhov'."
+        )
     if config.get("supergaussian"):
         raise NotImplementedError("The supergaussian absorber is not supported with FMR yet.")
-    if any(key.startswith("particle") for key in config):
-        raise NotImplementedError("Particle species cannot be coupled to FMR fields yet.")
     if any(key.startswith("field") for key in config):
         raise NotImplementedError("External or loaded fields cannot populate FMR patches yet.")
     if any(key.startswith("previous_field") for key in config):
         raise NotImplementedError("Previous-field restart cannot populate FMR patches yet.")
 
-    unsupported_diagnostics = ("dump_fields", "plotvelocities", "plotchargedensity")
+    unsupported_diagnostics = (
+        "dump_fields",
+        "dump_particles",
+        "plot_openpmd_particles",
+        "plotvelocities",
+        "plotchargedensity",
+    )
     enabled_diagnostics = [
         name for name in unsupported_diagnostics if plotting_parameters.get(name, False)
     ]
     if enabled_diagnostics:
         names = ", ".join(enabled_diagnostics)
-        raise NotImplementedError(f"FMR field diagnostics are not patch-aware yet: {names}.")
+        raise NotImplementedError(f"FMR diagnostics are not patch-aware yet: {names}.")
 
 
 def _tile_shape(values, shape, name):
@@ -90,21 +98,26 @@ def _positive_real(value, name):
     return float(value)
 
 
-def _solver_patch(shape, spacing, lower, pml_cells):
+def _solver_patch(shape, spacing, lower, pml_cells, tile_counts, field_mesh):
     upper = tuple(origin + cells * ds for origin, cells, ds in zip(lower, shape, spacing))
+    if any(cells % count != 0 for cells, count in zip(shape, tile_counts)):
+        raise ValueError(
+            "FMR padded solver shapes must divide the patch tile topology exactly."
+        )
+    tile_shape = tuple(cells // count for cells, count in zip(shape, tile_counts))
     return FMRSolverPatch(
         shape=shape,
         spacing=spacing,
         lower=lower,
         upper=upper,
         pml_cells=pml_cells,
-        tile_shape=shape,
-        field_mesh=make_field_mesh((1, 1, 1)),
+        tile_shape=tile_shape,
+        field_mesh=field_mesh,
     )
 
 
 def load_fmr_patches(config, dynamic_config, root_tile_shape):
-    """Parse an implicit root plus exactly one ratio-2 refined core."""
+    """Parse an implicit root plus an ordered ratio-2 refinement chain."""
 
     raw_fmr = config.get("fmr")
     enabled = _fmr_enabled(config)
@@ -114,8 +127,8 @@ def load_fmr_patches(config, dynamic_config, root_tile_shape):
         return ()
 
     raw_patches = raw_fmr.get("patches", ())
-    if len(raw_patches) != 1:
-        raise ValueError("WarpX-style field-only FMR requires exactly one [[fmr.patches]] entry.")
+    if not raw_patches:
+        raise ValueError("WarpX-style FMR requires at least one [[fmr.patches]] entry.")
 
     pml_cells = _three_ints(raw_fmr.get("pml_cells"), "pml_cells")
     if any(cells < 2 for cells in pml_cells):
@@ -134,6 +147,7 @@ def load_fmr_patches(config, dynamic_config, root_tile_shape):
     root_lower = tuple(float(dynamic_config[f"{axis}_min"]) for axis in ("x", "y", "z"))
     root_upper = tuple(float(dynamic_config[f"{axis}_max"]) for axis in ("x", "y", "z"))
 
+    root_field_mesh = _patch_mesh(root_shape, root_tile_shape)
     root_patch = FMRPatch(
         index=0,
         depth=0,
@@ -146,7 +160,7 @@ def load_fmr_patches(config, dynamic_config, root_tile_shape):
         lower=root_lower,
         upper=root_upper,
         tile_shape=root_tile_shape,
-        field_mesh=_patch_mesh(root_shape, root_tile_shape),
+        field_mesh=root_field_mesh,
         pml_cells=(0, 0, 0),
         pml_order=0.0,
         pml_target_reflection=0.0,
@@ -154,87 +168,145 @@ def load_fmr_patches(config, dynamic_config, root_tile_shape):
         coarse_solver=None,
     )
 
-    raw_patch = raw_patches[0]
-    patch_keys = {"parent", "refinement_ratio", "coarse_start", "coarse_stop"}
-    unsupported_options = sorted(set(raw_patch) - patch_keys)
-    if unsupported_options:
-        names = ", ".join(unsupported_options)
-        raise NotImplementedError(f"Unsupported FMR patch option(s): {names}.")
-    if raw_patch.get("parent") != 0:
-        raise ValueError("The one supported FMR patch must use parent = 0.")
-    if raw_patch.get("refinement_ratio") != 2:
-        raise ValueError("The field-only FMR implementation requires refinement_ratio = 2.")
-
-    parent_start = _three_ints(raw_patch.get("coarse_start"), "coarse_start")
-    parent_stop = _three_ints(raw_patch.get("coarse_stop"), "coarse_stop")
-    for start, stop, cells, pml_width in zip(
-        parent_start,
-        parent_stop,
-        root_shape,
-        pml_cells,
-    ):
-        if not 0 <= start < stop <= cells:
-            raise ValueError("FMR bounds must satisfy 0 <= coarse_start < coarse_stop <= root shape.")
-        if stop - start < 4:
-            raise ValueError("The refined core must span at least four root cells per axis.")
-        if start < pml_width or stop + pml_width > cells:
-            raise ValueError("The coarse-patch PML extent must remain inside the root domain.")
-
-    ratio = 2
-    coarse_pml_cells = pml_cells
-    fine_pml_cells = tuple(ratio * cells for cells in coarse_pml_cells)
-    coarse_core_shape = tuple(stop - start for start, stop in zip(parent_start, parent_stop))
-    fine_core_shape = tuple(ratio * cells for cells in coarse_core_shape)
-    fine_spacing = tuple(ds / ratio for ds in root_spacing)
-    core_lower = tuple(
-        lower + start * ds for lower, start, ds in zip(root_lower, parent_start, root_spacing)
-    )
-    core_upper = tuple(
-        lower + stop * ds for lower, stop, ds in zip(root_lower, parent_stop, root_spacing)
+    patch_keys = {
+        "parent",
+        "refinement_ratio",
+        "coarse_start",
+        "coarse_stop",
+        "tile_shape",
+    }
+    root_tile_counts = tuple(
+        cells // width for cells, width in zip(root_shape, root_tile_shape)
     )
 
-    coarse_solver_shape = tuple(
-        cells + 2 * pml for cells, pml in zip(coarse_core_shape, coarse_pml_cells)
-    )
-    coarse_solver_lower = tuple(
-        lower - pml * ds
-        for lower, pml, ds in zip(core_lower, coarse_pml_cells, root_spacing)
-    )
-    fine_solver_shape = tuple(
-        cells + 2 * pml for cells, pml in zip(fine_core_shape, fine_pml_cells)
-    )
-    fine_solver_lower = tuple(
-        lower - pml * ds
-        for lower, pml, ds in zip(core_lower, fine_pml_cells, fine_spacing)
-    )
+    patches = [root_patch]
+    for patch_index, raw_patch in enumerate(raw_patches, start=1):
+        unsupported_options = sorted(set(raw_patch) - patch_keys)
+        if unsupported_options:
+            names = ", ".join(unsupported_options)
+            raise NotImplementedError(f"Unsupported FMR patch option(s): {names}.")
 
-    patch = FMRPatch(
-        index=1,
-        depth=1,
-        parent=0,
-        refinement_ratio=ratio,
-        parent_start=parent_start,
-        parent_stop=parent_stop,
-        shape=fine_core_shape,
-        spacing=fine_spacing,
-        lower=core_lower,
-        upper=core_upper,
-        tile_shape=fine_core_shape,
-        field_mesh=make_field_mesh((1, 1, 1)),
-        pml_cells=pml_cells,
-        pml_order=pml_order,
-        pml_target_reflection=pml_target_reflection,
-        fine_solver=_solver_patch(
-            fine_solver_shape,
-            fine_spacing,
-            fine_solver_lower,
-            fine_pml_cells,
-        ),
-        coarse_solver=_solver_patch(
-            coarse_solver_shape,
-            root_spacing,
-            coarse_solver_lower,
-            coarse_pml_cells,
-        ),
-    )
-    return root_patch, patch
+        parent_index = patch_index - 1
+        if raw_patch.get("parent") != parent_index:
+            raise ValueError(
+                f"FMR patch {patch_index} must use parent = {parent_index}; "
+                "siblings and skipped levels are not supported."
+            )
+        if raw_patch.get("refinement_ratio") != 2:
+            raise ValueError("The FMR implementation requires refinement_ratio = 2.")
+
+        parent = patches[parent_index]
+        parent_start = _three_ints(raw_patch.get("coarse_start"), "coarse_start")
+        parent_stop = _three_ints(raw_patch.get("coarse_stop"), "coarse_stop")
+        for start, stop, cells, pml_width in zip(
+            parent_start,
+            parent_stop,
+            parent.shape,
+            pml_cells,
+        ):
+            if not 0 <= start < stop <= cells:
+                raise ValueError(
+                    "FMR bounds must satisfy 0 <= coarse_start < coarse_stop "
+                    "<= parent shape."
+                )
+            if stop - start < 4:
+                raise ValueError(
+                    "The refined core must span at least four parent cells per axis."
+                )
+            if start < pml_width or stop + pml_width > cells:
+                raise ValueError(
+                    "The coarse-patch PML extent must remain inside the parent patch."
+                )
+
+        ratio = 2
+        coarse_pml_cells = pml_cells
+        fine_pml_cells = tuple(ratio * cells for cells in coarse_pml_cells)
+        coarse_core_shape = tuple(
+            stop - start for start, stop in zip(parent_start, parent_stop)
+        )
+        fine_core_shape = tuple(ratio * cells for cells in coarse_core_shape)
+        fine_spacing = tuple(ds / ratio for ds in parent.spacing)
+        core_lower = tuple(
+            lower + start * ds
+            for lower, start, ds in zip(parent.lower, parent_start, parent.spacing)
+        )
+        core_upper = tuple(
+            lower + stop * ds
+            for lower, stop, ds in zip(parent.lower, parent_stop, parent.spacing)
+        )
+
+        coarse_solver_shape = tuple(
+            cells + 2 * pml
+            for cells, pml in zip(coarse_core_shape, coarse_pml_cells)
+        )
+        coarse_solver_lower = tuple(
+            lower - pml * ds
+            for lower, pml, ds in zip(core_lower, coarse_pml_cells, parent.spacing)
+        )
+        fine_solver_shape = tuple(
+            cells + 2 * pml
+            for cells, pml in zip(fine_core_shape, fine_pml_cells)
+        )
+        fine_solver_lower = tuple(
+            lower - pml * ds
+            for lower, pml, ds in zip(core_lower, fine_pml_cells, fine_spacing)
+        )
+
+        if any(
+            cells % count != 0
+            for cells, count in zip(fine_core_shape, root_tile_counts)
+        ):
+            raise ValueError(
+                "FMR patch shapes must divide the root device topology exactly."
+            )
+        default_tile_shape = tuple(
+            cells // count for cells, count in zip(fine_core_shape, root_tile_counts)
+        )
+        tile_shape = _tile_shape(
+            raw_patch.get("tile_shape", default_tile_shape),
+            fine_core_shape,
+            f"patch {patch_index} tile_shape",
+        )
+        tile_counts = tuple(
+            cells // width for cells, width in zip(fine_core_shape, tile_shape)
+        )
+        if tile_counts != root_tile_counts:
+            raise ValueError(
+                "FMR patch tile topology must match the root device topology."
+            )
+
+        patches.append(FMRPatch(
+            index=patch_index,
+            depth=patch_index,
+            parent=parent_index,
+            refinement_ratio=ratio,
+            parent_start=parent_start,
+            parent_stop=parent_stop,
+            shape=fine_core_shape,
+            spacing=fine_spacing,
+            lower=core_lower,
+            upper=core_upper,
+            tile_shape=tile_shape,
+            field_mesh=root_field_mesh,
+            pml_cells=pml_cells,
+            pml_order=pml_order,
+            pml_target_reflection=pml_target_reflection,
+            fine_solver=_solver_patch(
+                fine_solver_shape,
+                fine_spacing,
+                fine_solver_lower,
+                fine_pml_cells,
+                tile_counts,
+                root_field_mesh,
+            ),
+            coarse_solver=_solver_patch(
+                coarse_solver_shape,
+                parent.spacing,
+                coarse_solver_lower,
+                coarse_pml_cells,
+                tile_counts,
+                root_field_mesh,
+            ),
+        ))
+
+    return tuple(patches)

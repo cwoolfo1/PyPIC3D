@@ -1,4 +1,4 @@
-"""Geometry, transfer, and field state for WarpX-style field-only FMR."""
+"""Geometry, transfer, and field state for WarpX-style FMR."""
 
 from typing import NamedTuple
 
@@ -54,21 +54,23 @@ class FMRTransferMap(NamedTuple):
 
 
 class FMRPatchRuntime(NamedTuple):
-    """Grids and transfers for the one supported refinement patch."""
+    """Grids and transfers for one parent-linked refinement patch."""
 
     grids: GridParameters
     fine_grids: GridParameters
     coarse_grids: GridParameters
-    root_to_coarse_e_maps: tuple
-    root_to_coarse_b_maps: tuple
+    parent_to_coarse_e_maps: tuple
+    parent_to_coarse_b_maps: tuple
     coarse_to_fine_e_maps: tuple
     coarse_to_fine_b_maps: tuple
+    fine_to_aux_e_maps: tuple
+    fine_to_aux_b_maps: tuple
     coarse_to_aux_e_maps: tuple
     coarse_to_aux_b_maps: tuple
 
 
 class FMRHierarchy(NamedTuple):
-    """Dynamic runtime data for one root and one refinement patch."""
+    """Dynamic runtime data for the root and ordered refinement chain."""
 
     patches: tuple
 
@@ -88,4 +90,4 @@ class FMRState(NamedTuple):
     """Field-only FMR evolution state stored in the solver PML-state slot."""
 
     root_pml: object
-    patch_pair: FMRPatchPairState
+    patch_pairs: tuple

@@ -236,11 +236,16 @@ def dump_parameters_to_toml(simulation_stats, static_parameters, dynamic_paramet
             ],
         }
 
-    n_species = particles.active.shape[3]
+    particle_levels = particles if static_parameters.fmr_enabled else (particles,)
+    n_species = particle_levels[0].active.shape[3]
     species_names = plotting_parameters.get("particle_species_names")
     species_metadata = plotting_parameters.get("particle_species_metadata")
-    tile_shape = static_parameters.tile_shape
-    tile_shape = [int(width) for width in tile_shape]
+    tile_shapes = [
+        [int(width) for width in patch.tile_shape]
+        for patch in static_parameters.fmr_patches
+    ] if static_parameters.fmr_enabled else [
+        [int(width) for width in static_parameters.tile_shape]
+    ]
 
     for species_index in range(n_species):
         if species_names is None:
@@ -248,7 +253,11 @@ def dump_parameters_to_toml(simulation_stats, static_parameters, dynamic_paramet
         else:
             name = species_names[species_index]
 
-        active_particles = int(jnp.sum(particles.active[:, :, :, species_index, :]))
+        level_counts = [
+            int(jnp.sum(level.active[:, :, :, species_index, :]))
+            for level in particle_levels
+        ]
+        active_particles = sum(level_counts)
         if species_metadata is None:
             particle_dict = {"name": name}
         else:
@@ -261,7 +270,11 @@ def dump_parameters_to_toml(simulation_stats, static_parameters, dynamic_paramet
 
         particle_dict["storage"] = "tiled"
         particle_dict["active_particles"] = active_particles
-        particle_dict["tile_shape"] = tile_shape
+        if static_parameters.fmr_enabled:
+            particle_dict["active_particles_by_level"] = level_counts
+            particle_dict["tile_shape_by_level"] = tile_shapes
+        else:
+            particle_dict["tile_shape"] = tile_shapes[0]
         config["particles"].append(particle_dict)
 
     config["version"] = {

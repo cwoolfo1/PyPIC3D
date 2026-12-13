@@ -40,13 +40,16 @@ class TestFMRAnnularWave(unittest.TestCase):
             lambda field_state: jax.lax.fori_loop(0, 8, advance, field_state)
         )(fields)
 
-        E_root, E_aux = fields[0]
-        pair = fields[6].patch_pair
+        self.assertEqual(len(fields[0]), 3)
+        self.assertEqual(len(fields[6].patch_pairs), 2)
+        E_root = fields[0][0]
+        E_aux = fields[0][1]
+        pair = fields[6].patch_pairs[0]
         runtime = dynamic.fmr.patches[1]
         E_root_coarse = interpolate_fields(
             E_root,
             tuple(jnp.zeros_like(component) for component in pair.E_coarse),
-            runtime.root_to_coarse_e_maps,
+            runtime.parent_to_coarse_e_maps,
         )
         E_root_aux = interpolate_fields(
             E_root_coarse,

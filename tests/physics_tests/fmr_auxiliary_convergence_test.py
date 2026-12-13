@@ -14,7 +14,6 @@ from PyPIC3D.solvers.yee.fmr import (
     initialize_fmr_fields_from_root,
 )
 from PyPIC3D.solvers.yee.fmr.grids import component_tiled_coordinates
-from PyPIC3D.solvers.yee.fmr.hierarchy import _fine_core_field
 from PyPIC3D.solvers.yee.fmr.transfers import interpolate_fields
 
 
@@ -169,7 +168,7 @@ def _run_resolution(resolution):
     fields, static, dynamic = _initialize_resolution(resolution)
     E_root, E_aux = fields[0]
     B_root, B_aux = fields[1]
-    pair = fields[6].patch_pair
+    pair = fields[6].patch_pairs[0]
     runtime = dynamic.fmr.patches[1]
     patch = static.fmr_patches[1]
     g = int(static.guard_cells)
@@ -177,12 +176,12 @@ def _run_resolution(resolution):
     E_root_coarse = interpolate_fields(
         E_root,
         tuple(jnp.zeros_like(component) for component in pair.E_coarse),
-        runtime.root_to_coarse_e_maps,
+        runtime.parent_to_coarse_e_maps,
     )
     B_root_coarse = interpolate_fields(
         B_root,
         tuple(jnp.zeros_like(component) for component in pair.B_coarse),
-        runtime.root_to_coarse_b_maps,
+        runtime.parent_to_coarse_b_maps,
     )
     E_root_aux = interpolate_fields(
         E_root_coarse,
@@ -204,17 +203,17 @@ def _run_resolution(resolution):
         tuple(jnp.zeros_like(component) for component in B_aux),
         runtime.coarse_to_aux_b_maps,
     )
-    E_fine_core = _fine_core_field(
+    E_fine_core = interpolate_fields(
         pair.E_fine,
-        patch,
-        g,
         tuple(jnp.zeros_like(component) for component in E_aux),
+        runtime.fine_to_aux_e_maps,
+        patch.field_mesh,
     )
-    B_fine_core = _fine_core_field(
+    B_fine_core = interpolate_fields(
         pair.B_fine,
-        patch,
-        g,
         tuple(jnp.zeros_like(component) for component in B_aux),
+        runtime.fine_to_aux_b_maps,
+        patch.field_mesh,
     )
 
     final_time = float(static.Nt) * float(dynamic.dt)

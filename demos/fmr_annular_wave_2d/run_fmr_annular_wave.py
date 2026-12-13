@@ -1,4 +1,4 @@
-"""Focus a z-invariant annular electromagnetic pulse through an FMR patch."""
+"""Focus a z-invariant annular pulse through a nested FMR hierarchy."""
 
 import argparse
 from pathlib import Path
@@ -83,7 +83,7 @@ def annular_wave_fields(grids, wave_speed, templates):
 
 
 def initialize_annular_wave(fields, static_parameters, dynamic_parameters):
-    """Seed the root pulse, then construct the fine/coarse correction pair."""
+    """Seed the root pulse, then construct the nested correction pairs."""
 
     E_root = fields[0][0]
     B_root = fields[1][0]

@@ -162,56 +162,6 @@ def _local_refresh_reduced_axis(tile, axis, g, boundary_condition):
     return tile
 
 
-def _refresh_single_logical_tile_axis(tile, axis, g, boundary_condition):
-    """Refresh one logical tile without cross-device communication."""
-
-    lower_ghost, upper_ghost, lower_interior, upper_interior = _axis_slices(axis, g)
-    if boundary_condition == BC_PERIODIC:
-        tile = tile.at[lower_ghost].set(tile[upper_interior])
-        tile = tile.at[upper_ghost].set(tile[lower_interior])
-    elif boundary_condition == BC_CONSTANT:
-        lower_ghost, upper_ghost, lower_plane, upper_plane = _axis_constant_boundary_slices(axis, g)
-        tile = tile.at[lower_ghost].set(
-            jnp.broadcast_to(tile[lower_plane], tile[lower_ghost].shape)
-        )
-        tile = tile.at[upper_ghost].set(
-            jnp.broadcast_to(tile[upper_plane], tile[upper_ghost].shape)
-        )
-    else:
-        tile = tile.at[lower_ghost].set(0.0)
-        tile = tile.at[upper_ghost].set(0.0)
-    return tile
-
-
-def _refresh_replicated_single_tile(field_tiles, boundary_conditions, g):
-    """Refresh a one-tile field replicated over a larger device mesh."""
-
-    def refresh_component(component):
-        tile = component[0, 0, 0]
-        for axis, boundary_condition in enumerate(boundary_conditions):
-            tile = _refresh_single_logical_tile_axis(
-                tile, axis, g, boundary_condition
-            )
-        return tile[jnp.newaxis, jnp.newaxis, jnp.newaxis]
-
-    if _is_stacked_tiled_vector_field(field_tiles):
-        return jax.vmap(refresh_component)(field_tiles)
-    if isinstance(field_tiles, (tuple, list)):
-        refreshed = tuple(refresh_component(component) for component in field_tiles)
-        return refreshed if isinstance(field_tiles, tuple) else list(refreshed)
-    return refresh_component(field_tiles)
-
-
-def _uses_replicated_single_tile(field_tiles, mesh):
-    if _is_stacked_tiled_vector_field(field_tiles):
-        tile_grid_shape = tuple(int(width) for width in field_tiles.shape[1:4])
-    elif isinstance(field_tiles, (tuple, list)):
-        tile_grid_shape = tuple(int(width) for width in field_tiles[0].shape[:3])
-    else:
-        tile_grid_shape = tuple(int(width) for width in field_tiles.shape[:3])
-    return tile_grid_shape == (1, 1, 1) and math.prod(mesh.devices.shape) > 1
-
-
 def _axis_slices(axis, g):
     lower_ghost = [slice(None), slice(None), slice(None)]
     upper_ghost = [slice(None), slice(None), slice(None)]
@@ -678,17 +628,10 @@ def update_tiled_ghost_cells(field_tiles, static_parameters, num_guard_cells=2, 
 
     tile_shape = tuple(int(width) for width in static_parameters.tile_shape)
     mesh = static_parameters.field_mesh
-    boundary_conditions = _boundary_conditions_for_type(static_parameters, bc_type)
-    if _uses_replicated_single_tile(field_tiles, mesh):
-        return _refresh_replicated_single_tile(
-            field_tiles,
-            boundary_conditions,
-            int(num_guard_cells),
-        )
     updater = make_distributed_ghost_updater(
         mesh,
         tile_shape,
-        boundary_conditions,
+        _boundary_conditions_for_type(static_parameters, bc_type),
         num_guard_cells,
     )
     return updater(field_tiles)
@@ -705,17 +648,10 @@ def update_tiled_vector_ghost_cells(field_tiles, static_parameters, num_guard_ce
 
     tile_shape = tuple(int(width) for width in static_parameters.tile_shape)
     mesh = static_parameters.field_mesh
-    boundary_conditions = _boundary_conditions_for_type(static_parameters, bc_type)
-    if _uses_replicated_single_tile(field_tiles, mesh):
-        return _refresh_replicated_single_tile(
-            field_tiles,
-            boundary_conditions,
-            int(num_guard_cells),
-        )
     updater = make_distributed_vector_ghost_updater(
         mesh,
         tile_shape,
-        boundary_conditions,
+        _boundary_conditions_for_type(static_parameters, bc_type),
         num_guard_cells,
     )
     return updater(field_tiles)
@@ -733,19 +669,6 @@ def apply_tiled_zero_boundary(field_tiles, static_parameters, axis, num_guard_ce
 
     tile_shape = tuple(int(width) for width in static_parameters.tile_shape)
     mesh = static_parameters.field_mesh
-    if _uses_replicated_single_tile(field_tiles, mesh):
-        g = int(num_guard_cells)
-        lower_plane = [slice(None)] * 6
-        upper_plane = [slice(None)] * 6
-        lower_plane[3 + axis] = g
-        upper_plane[3 + axis] = -g - 1
-        field_tiles = field_tiles.at[tuple(lower_plane)].set(0.0)
-        field_tiles = field_tiles.at[tuple(upper_plane)].set(0.0)
-        return update_tiled_ghost_cells(
-            field_tiles,
-            static_parameters,
-            num_guard_cells,
-        )
     apply_bc = make_distributed_zero_boundary(
         mesh,
         tile_shape,

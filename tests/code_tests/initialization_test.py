@@ -230,7 +230,7 @@ class TestInitializationFunctions(unittest.TestCase):
             # dump a dummy config file to tmp directory and confirm it can be read
             # in correctly
 
-    def test_initialize_simulation_builds_field_only_fmr_patches(self):
+    def test_initialize_simulation_builds_fmr_patches(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
             config["simulation_parameters"]["dt"] = 0.05
@@ -249,7 +249,16 @@ class TestInitializationFunctions(unittest.TestCase):
         self.assertTrue(static_parameters.fmr_enabled)
         self.assertEqual(len(static_parameters.fmr_patches), 2)
         self.assertEqual(len(dynamic_parameters.fmr.patches), 2)
-        self.assertEqual(particles.active.shape[3], 0)
+        self.assertEqual(len(particles), 2)
+        self.assertTrue(all(level.active.shape[3] == 0 for level in particles))
+        self.assertEqual(
+            particles[0].active.sharding.mesh,
+            static_parameters.fmr_patches[0].field_mesh,
+        )
+        self.assertEqual(
+            particles[1].active.sharding.mesh,
+            static_parameters.fmr_patches[1].field_mesh,
+        )
 
         fine_patch = static_parameters.fmr_patches[1]
         self.assertEqual(fine_patch.shape, (8, 8, 8))
@@ -278,8 +287,8 @@ class TestInitializationFunctions(unittest.TestCase):
         self.assertEqual(rho.ndim, 6)
         self.assertEqual(phi.ndim, 6)
         self.assertIsInstance(pml_state, FMRState)
-        self.assertEqual(pml_state.patch_pair.E_fine[0].shape, (1, 1, 1, 20, 20, 20))
-        self.assertEqual(pml_state.patch_pair.E_coarse[0].shape, (1, 1, 1, 12, 12, 12))
+        self.assertEqual(pml_state.patch_pairs[0].E_fine[0].shape, (1, 1, 1, 20, 20, 20))
+        self.assertEqual(pml_state.patch_pairs[0].E_coarse[0].shape, (1, 1, 1, 12, 12, 12))
         self.assertFalse(bool(overflow))
 
         field_map = plotting_parameters["field_map"]
@@ -316,6 +325,23 @@ class TestInitializationFunctions(unittest.TestCase):
         self.assertAlmostEqual(float(dynamic_parameters.dx), 1.0)
         self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 6.0)
 
+    def test_multilevel_fmr_uses_deepest_spacing_for_automatic_dt(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            config = self._fmr_config(tmpdir)
+            config["fmr"]["patches"].append({
+                "parent": 1,
+                "refinement_ratio": 2,
+                "coarse_start": [2, 2, 2],
+                "coarse_stop": [6, 6, 6],
+            })
+            result = initialize_simulation(config)
+
+        static_parameters = result[3]
+        dynamic_parameters = result[4]
+        self.assertEqual(len(static_parameters.fmr_patches), 3)
+        self.assertEqual(static_parameters.fmr_patches[2].spacing, (0.25, 0.25, 0.25))
+        self.assertAlmostEqual(float(dynamic_parameters.dt), 1.0 / 12.0)
+
     def test_initialize_simulation_preserves_explicit_dt_with_fmr(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             config = self._fmr_config(tmpdir)
@@ -335,14 +361,21 @@ class TestInitializationFunctions(unittest.TestCase):
                 initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
-            config["particle1"] = {}
-            with self.assertRaisesRegex(NotImplementedError, "Particle species"):
+            config["simulation_parameters"]["current_calculation"] = "esirkepov"
+            with self.assertRaisesRegex(NotImplementedError, "j_from_rhov"):
                 initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
             config["plotting"] = {"dump_fields": True}
             with self.assertRaisesRegex(NotImplementedError, "not patch-aware"):
                 initialize_simulation(config)
+
+            for diagnostic in ("dump_particles", "plot_openpmd_particles"):
+                with self.subTest(diagnostic=diagnostic):
+                    config = self._fmr_config(tmpdir)
+                    config["plotting"] = {diagnostic: True}
+                    with self.assertRaisesRegex(NotImplementedError, "not patch-aware"):
+                        initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
             config["fmr"]["subcycling"] = True
@@ -391,7 +424,7 @@ class TestInitializationFunctions(unittest.TestCase):
 
             config = self._fmr_config(tmpdir)
             config["fmr"]["patches"].append(dict(config["fmr"]["patches"][0]))
-            with self.assertRaisesRegex(ValueError, "exactly one"):
+            with self.assertRaisesRegex(ValueError, "must use parent = 1"):
                 initialize_simulation(config)
 
             config = self._fmr_config(tmpdir)
@@ -425,7 +458,7 @@ class TestInitializationFunctions(unittest.TestCase):
 
             config = self._fmr_config(tmpdir)
             config["fmr"]["patches"][0]["tile_shape"] = [4, 4, 4]
-            with self.assertRaisesRegex(NotImplementedError, "Unsupported FMR patch option"):
+            with self.assertRaisesRegex(ValueError, "must match the root device topology"):
                 initialize_simulation(config)
 
     def test_initialize_static_metric_loads_previous_fields_from_npy(self):

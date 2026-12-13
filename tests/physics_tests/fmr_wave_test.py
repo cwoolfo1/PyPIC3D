@@ -107,7 +107,7 @@ class TestFMRPMLTrajectory(unittest.TestCase):
         leaves = jax.tree_util.tree_leaves((fields[0], fields[1], fields[6]))
         self.assertTrue(all(bool(jnp.all(jnp.isfinite(array))) for array in leaves))
 
-        pair = fields[6].patch_pair
+        pair = fields[6].patch_pairs[0]
         fine_e_memory, fine_b_memory, _profiles = pair.fine_pml
         coarse_e_memory, coarse_b_memory, _profiles = pair.coarse_pml
         self.assertGreater(

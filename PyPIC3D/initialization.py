@@ -40,6 +40,7 @@ from PyPIC3D.solvers.electrostatic.time_loop import time_loop_electrostatic
 from PyPIC3D.solvers.gr_static.time_loop import time_loop_static_metric
 from PyPIC3D.solvers.yee.fmr import (
     build_fmr_hierarchy,
+    initialize_fmr_particles,
     initialize_fmr_fields_from_root,
     load_fmr_patches,
     time_loop_electrodynamic_fmr_fields,
@@ -498,27 +499,35 @@ def initialize_simulation(toml_file):
         dynamic_parameters,
     )
     particles = shard_tiled_particles(particles, static_parameters)
+    if fmr_enabled:
+        particles, particle_overflow = initialize_fmr_particles(
+            particles,
+            static_parameters,
+        )
+        if bool(jax.device_get(particle_overflow)):
+            raise RuntimeError("FMR particle tile capacity overflowed during initialization")
     plotting_parameters = {
         **plotting_parameters,
         "particle_species_names": particle_species_names,
         "particle_species_metadata": particle_metadata,
     }
 
-    initial_particle_records = particles_for_output(
-        particles,
-        species_config=species_config,
-        species_names=particle_species_names,
-        static_parameters=static_parameters,
-        dynamic_parameters=dynamic_parameters,
-    )
-    for particle_record in initial_particle_records:
-        name = particle_record.name.replace(" ", "_")
-        plot_initial_histograms(
-            particle_record,
-            dynamic_parameters,
-            path=f"{static_parameters.output_dir}/data",
-            name=name,
+    if not fmr_enabled:
+        initial_particle_records = particles_for_output(
+            particles,
+            species_config=species_config,
+            species_names=particle_species_names,
+            static_parameters=static_parameters,
+            dynamic_parameters=dynamic_parameters,
         )
+        for particle_record in initial_particle_records:
+            name = particle_record.name.replace(" ", "_")
+            plot_initial_histograms(
+                particle_record,
+                dynamic_parameters,
+                path=f"{static_parameters.output_dir}/data",
+                name=name,
+            )
 
     print_stats(static_parameters, dynamic_parameters)
 
@@ -527,9 +536,13 @@ def initialize_simulation(toml_file):
     else:
         plasma_parameters = {}
 
-    particle_sanity_check(particles)
+    if fmr_enabled:
+        for particle_level in particles:
+            particle_sanity_check(particle_level)
+    else:
+        particle_sanity_check(particles)
 
-    if plotting_parameters["dump_particles"]:
+    if plotting_parameters["dump_particles"] and not fmr_enabled:
         write_openpmd_initial_particles(
             particles,
             static_parameters,
@@ -600,7 +613,7 @@ def initialize_simulation(toml_file):
         static_metric_state = D_previous, B_previous
         print("Skipping flat-space energy diagnostics for static_metric fields and covariant particle u_i\n")
     elif fmr_enabled:
-        print("Skipping single-resolution energy diagnostics for field-only FMR\n")
+        print("Skipping single-resolution energy diagnostics for FMR\n")
     else:
         total_E, total_B = add_external_fields(E, B, external_fields)
         e_energy, b_energy, kinetic_energy = compute_energy(
@@ -629,7 +642,7 @@ def initialize_simulation(toml_file):
         print("Using electrostatic solver")
         evolve_loop = time_loop_electrostatic
     elif fmr_enabled:
-        print("Using field-only electrodynamic Yee FMR solver")
+        print("Using direct-current particle electrodynamic Yee FMR solver")
         evolve_loop = time_loop_electrodynamic_fmr_fields
     else:
         print("Using electrodynamic Yee solver")

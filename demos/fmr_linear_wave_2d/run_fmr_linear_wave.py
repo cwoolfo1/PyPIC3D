@@ -60,7 +60,7 @@ def linear_wave_fields(grids, wave_speed):
 
 
 def initialize_linear_wave(fields, static_parameters, dynamic_parameters):
-    """Seed the root wave, then construct the fine/coarse correction pair."""
+    """Seed the root wave, then construct the nested correction pairs."""
 
     E_root = fields[0][0]
     B_root = fields[1][0]
@@ -91,10 +91,10 @@ def initialize_linear_wave(fields, static_parameters, dynamic_parameters):
     return (E, B, J, *fields[3:6], fmr_state, fields[7])
 
 
-def run_demo(output_dir=None, number_of_steps=None):
+def run_demo(output_dir=None, number_of_steps=None, config_path=CONFIG_PATH):
     """Initialize, evolve, and write the complete openPMD FMR series."""
 
-    config = toml.load(CONFIG_PATH)
+    config = toml.load(config_path)
     config["simulation_parameters"]["output_dir"] = str(DEMO_DIR)
 
     (
@@ -163,11 +163,12 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--steps", type=int)
+    parser.add_argument("--config", type=Path, default=CONFIG_PATH)
     arguments = parser.parse_args()
 
     jax.config.update("jax_enable_x64", True)
     jax.config.update("jax_platform_name", "cpu")
-    run_demo(arguments.output_dir, arguments.steps)
+    run_demo(arguments.output_dir, arguments.steps, arguments.config)
 
 
 if __name__ == "__main__":

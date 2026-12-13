@@ -1,4 +1,4 @@
-"""openPMD patch-series output and viewer helpers for field-only FMR."""
+"""openPMD patch-series field output and viewer helpers for FMR."""
 
 from dataclasses import dataclass
 import importlib.metadata

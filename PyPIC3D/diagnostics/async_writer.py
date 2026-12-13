@@ -365,9 +365,6 @@ class AsyncFMROpenPMDFieldWriter(_AsyncSnapshotWriter):
         self.dynamic_parameters = dynamic_parameters
         self.patch_geometry = tuple(static_parameters.fmr_patches)
 
-        if len(self.patch_geometry) != 2:
-            raise ValueError("Field-only FMR openPMD output requires root plus one auxiliary patch.")
-
         self.patches = build_fmr_patch_descriptors(
             self.patch_geometry,
             static_parameters.guard_cells,
